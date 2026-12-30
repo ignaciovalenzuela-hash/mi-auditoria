@@ -1,12 +1,15 @@
 (async function(){
 /* 👇 TODOS TUS IDs CARGADOS 👇 */
-const ids=[55853, 55901, 55933, 55854, 55902, 55934, 55855, 55903, 55935, 55856, 55904, 55936, 55857, 55905, 55937, 55858, 55906, 55938, 55980, 55859, 55907, 55939, 55960, 55981, 55860, 55908, 55940, 55961, 55982, 55861, 55909, 55941, 55962, 55983, 55862];
+const ids=[55853, 55901, 55933, 55854, 55902, 55934, 55855, 55903, 55935, 55856, 55904, 55936, 55857, 55905, 55937];
 const coloresPastel=['#ffffff', '#f8fafc'];
 const UMBRAL_INACTIVIDAD_ESTUDIANTE = 7; // Días sin ingreso para alerta de retención
 const UMBRAL_NOTA_BAJA = 4.5;            // Nota igual o inferior para alerta de retención
+const STORAGE_KEY_CORREOS = 'revisor_ecampus_historial_correos_v1';
 
-// Estado global en memoria para modales y acciones seguras
+// Estado global en memoria para modales y actualizaciones en vivo
 window.__DATOS_AUDITORIA__ = [];
+window.__MODAL_RET_ACTUAL__ = null;
+window.__RENDER_RET_GLOBAL__ = null;
 
 // 🛑 RESGUARDO DE RED: Función para pausar la ejecución de peticiones
 const esperar = ms => new Promise(res => setTimeout(res, ms));
@@ -59,7 +62,204 @@ function formatearNotaCL(num) {
     return Number(num).toFixed(1).replace('.', ',');
 }
 
-// ⏱️ Cálculo exacto de días de inactividad a partir del texto de Moodle
+function formatearFechaCorta(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return "";
+    let d = String(dateObj.getDate()).padStart(2, '0');
+    let m = String(dateObj.getMonth() + 1).padStart(2, '0');
+    let y = dateObj.getFullYear();
+    return `${d}/${m}/${y}`;
+}
+
+function formatearFechaHora(isoStr) {
+    if (!isoStr) return "";
+    let dt = new Date(isoStr);
+    if (isNaN(dt.getTime())) return "";
+    let d = String(dt.getDate()).padStart(2, '0');
+    let m = String(dt.getMonth() + 1).padStart(2, '0');
+    let hh = String(dt.getHours()).padStart(2, '0');
+    let mm = String(dt.getMinutes()).padStart(2, '0');
+    return `${d}/${m} ${hh}:${mm}`;
+}
+
+// =========================================================================
+// 🗂️ REGISTRO PERSISTENTE DE CORREOS ENVIADOS (localStorage)
+// =========================================================================
+
+function cargarHistorialCorreos() {
+    try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY_CORREOS) || '{}');
+    } catch (e) {
+        return {};
+    }
+}
+
+function guardarHistorialCorreos(mapa) {
+    try {
+        localStorage.setItem(STORAGE_KEY_CORREOS, JSON.stringify(mapa));
+    } catch (e) {
+        console.error("No se pudo guardar en localStorage", e);
+    }
+}
+
+function claveContactoEstudiante(idCurso, est) {
+    let identificador = (est.correo && est.correo.includes('@'))
+        ? est.correo.toLowerCase().trim()
+        : (est.id ? `uid_${est.id}` : normalizarTexto(est.nombre));
+    return `${idCurso}::${identificador}`;
+}
+
+function obtenerRegistroContacto(idCurso, est) {
+    let mapa = cargarHistorialCorreos();
+    return mapa[claveContactoEstudiante(idCurso, est)] || null;
+}
+
+function registrarEnvioContacto(idCurso, est, tipo) {
+    let mapa = cargarHistorialCorreos();
+    let clave = claveContactoEstudiante(idCurso, est);
+    let ahoraIso = new Date().toISOString();
+    let prev = mapa[clave] || { historial: [] };
+    prev.enviado = true;
+    prev.ultimoEnvio = ahoraIso;
+    prev.ultimoTipo = tipo;
+    prev.nombre = est.nombre;
+    prev.correo = est.correo;
+    prev.historial = Array.isArray(prev.historial) ? prev.historial : [];
+    prev.historial.push({ fecha: ahoraIso, tipo });
+    mapa[clave] = prev;
+    guardarHistorialCorreos(mapa);
+    return prev;
+}
+
+function eliminarRegistroContacto(idCurso, est) {
+    let mapa = cargarHistorialCorreos();
+    let clave = claveContactoEstudiante(idCurso, est);
+    delete mapa[clave];
+    guardarHistorialCorreos(mapa);
+}
+
+function etiquetaTipoCorreo(tipo) {
+    if (tipo === 'ambos') return 'Ambos';
+    if (tipo === 'inactividad') return 'Inactividad';
+    if (tipo === 'notas') return 'Notas';
+    if (tipo === 'manual') return 'Manual';
+    return tipo || '';
+}
+
+function actualizarBotonRetencionEnTabla(cursoIdx) {
+    let curso = window.__DATOS_AUDITORIA__[cursoIdx];
+    if (!curso || !curso.retencion) return;
+    let btn = document.getElementById(`btn-ret-curso-${cursoIdx}`);
+    let total = curso.retencion.enRiesgo.length;
+    let enviados = curso.retencion.enRiesgo.filter(e => {
+        let reg = obtenerRegistroContacto(curso.idCurso, e);
+        return reg && reg.enviado;
+    }).length;
+    let pendientes = total - enviados;
+
+    let bgRet = '#27ae60';
+    let txtRet = '🛡️ Retención (0)';
+    if (total > 0) {
+        if (pendientes === 0) {
+            bgRet = '#27ae60';
+            txtRet = `🛡️ Retención (${total} ✅)`;
+        } else {
+            bgRet = curso.retencion.countAmbos > 0 ? '#922b21' : '#d35400';
+            txtRet = enviados > 0
+                ? `🛡️ Ret. (${pendientes} pend./${total})`
+                : `🛡️ Retención (${total})`;
+        }
+    }
+    if (btn) {
+        btn.style.background = bgRet;
+        btn.textContent = txtRet;
+    }
+    // Actualizar texto de pestaña global de retención
+    let tabRet = document.getElementById('tabRetencion');
+    if (tabRet) {
+        let totAll = 0, pendAll = 0;
+        window.__DATOS_AUDITORIA__.forEach(c => {
+            if (!c.retencion) return;
+            c.retencion.enRiesgo.forEach(e => {
+                totAll++;
+                let r = obtenerRegistroContacto(c.idCurso, e);
+                if (!r || !r.enviado) pendAll++;
+            });
+        });
+        tabRet.textContent = `🛡️ Retención Estudiantil (${pendAll} pend. / ${totAll} alertas)`;
+    }
+}
+
+window.toggleEstadoContactoRetencion = function(cursoIdx, estIdx) {
+    let curso = window.__DATOS_AUDITORIA__[cursoIdx];
+    if (!curso || !curso.retencion || !curso.retencion.enRiesgo[estIdx]) return;
+    let est = curso.retencion.enRiesgo[estIdx];
+    let reg = obtenerRegistroContacto(curso.idCurso, est);
+
+    if (reg && reg.enviado) {
+        eliminarRegistroContacto(curso.idCurso, est);
+        mostrarToast(`↩️ ${est.nombre} marcado como pendiente`);
+    } else {
+        registrarEnvioContacto(curso.idCurso, est, 'manual');
+        mostrarToast(`✅ ${est.nombre} marcado como contactado`);
+    }
+
+    actualizarBotonRetencionEnTabla(cursoIdx);
+    if (window.__MODAL_RET_ACTUAL__ && window.__MODAL_RET_ACTUAL__.cursoIdx === cursoIdx) {
+        window.__MODAL_RET_ACTUAL__.render();
+    }
+    if (typeof window.__RENDER_RET_GLOBAL__ === 'function') {
+        window.__RENDER_RET_GLOBAL__();
+    }
+};
+
+window.respaldarHistorialCorreos = function() {
+    let datos = cargarHistorialCorreos();
+    let total = Object.keys(datos).length;
+    if (total === 0) {
+        alert("Aún no hay correos registrados en el historial.");
+        return;
+    }
+    let blob = new Blob([JSON.stringify(datos, null, 2)], { type: 'application/json' });
+    let url = URL.createObjectURL(blob);
+    let a = document.createElement('a');
+    a.href = url;
+    a.download = `Historial_Correos_Retencion_${new Date().toISOString().split('T')[0]}.json`;
+    a.click();
+    mostrarToast(`💾 Respaldo descargado (${total} registros)`);
+};
+
+window.importarHistorialCorreos = function() {
+    let input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.onchange = e => {
+        let file = e.target.files[0];
+        if (!file) return;
+        let reader = new FileReader();
+        reader.onload = ev => {
+            try {
+                let importado = JSON.parse(ev.target.result);
+                if (typeof importado !== 'object' || importado === null) throw new Error("Formato inválido");
+                let actual = cargarHistorialCorreos();
+                let combinado = { ...actual, ...importado };
+                guardarHistorialCorreos(combinado);
+                window.__DATOS_AUDITORIA__.forEach((_, idx) => actualizarBotonRetencionEnTabla(idx));
+                if (typeof window.__RENDER_RET_GLOBAL__ === 'function') window.__RENDER_RET_GLOBAL__();
+                if (window.__MODAL_RET_ACTUAL__) window.__MODAL_RET_ACTUAL__.render();
+                mostrarToast(`📂 Historial cargado (${Object.keys(combinado).length} registros)`);
+            } catch (err) {
+                alert("El archivo seleccionado no es un respaldo válido de historial.");
+            }
+        };
+        reader.readAsText(file);
+    };
+    input.click();
+};
+
+// =========================================================================
+// ⏱️ FECHAS, CICLOS Y PLAZOS (CON RESOLUCIÓN CRONOLÓGICA DE CAMBIO DE AÑO)
+// =========================================================================
+
 function calcularDiasInactividad(txtAcceso) {
     let acc = normalizarTexto(txtAcceso);
     if (!acc) return -1;
@@ -86,13 +286,11 @@ function calcularDiasInactividad(txtAcceso) {
     return totalDias;
 }
 
-// 📅 Parser robusto de fechas de Moodle (con detección de año explícito)
 function extraerInfoFecha(texto, anioDefecto = null) {
     if (!texto || /cierre del curso|no especificada/i.test(texto)) return null;
     let t = texto.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     let anioBase = anioDefecto || new Date().getFullYear();
 
-    // Formato dd/mm/yyyy o dd-mm-yyyy
     let matchNum = t.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b/);
     if (matchNum) {
         let dia = parseInt(matchNum[1], 10);
@@ -104,7 +302,6 @@ function extraerInfoFecha(texto, anioDefecto = null) {
         }
     }
 
-    // Formato textual: "18 de agosto de 2026", "18 de agosto", "18 ago 2026"
     let meses = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
     let mesesAbrev = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
 
@@ -124,41 +321,68 @@ function extraerInfoFecha(texto, anioDefecto = null) {
     return { fecha: new Date(anio, mesIdx, dia), tieneAnio };
 }
 
-function parsearFechaMoodle(texto, anioDefecto = null) {
-    let info = extraerInfoFecha(texto, anioDefecto);
-    return info ? info.fecha : null;
+function finDeDia(dateObj) {
+    if (!dateObj) return null;
+    return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 23, 59, 59, 999);
 }
 
-// 🔄 Ajuste cronológico de años para cursos que cruzan de dic a ene/feb sin año explícito
-function resolverAniosCronologicos(listaInfos) {
-    let validas = listaInfos.filter(Boolean);
-    if (validas.length === 0) return [];
+// 🔄 Resuelve años cronológicos de todo el curso y guarda Date reales en unidades y actividades
+function resolverFechasCurso(arregloUnidades, mapaActividadFechas) {
+    let registros = [];
 
-    let conAnio = validas.filter(x => x.tieneAnio);
+    arregloUnidades.forEach(u => {
+        let infoIni = extraerInfoFecha(u.inicio);
+        if (infoIni) registros.push({ destino: u, campo: 'inicioDate', ...infoIni });
+        if (u.termino && !/cierre del curso/i.test(u.termino)) {
+            let infoFin = extraerInfoFecha(u.termino);
+            if (infoFin) registros.push({ destino: u, campo: 'terminoDate', ...infoFin });
+        }
+    });
+
+    Object.values(mapaActividadFechas).forEach(fObj => {
+        if (fObj.apertura) {
+            let infoA = extraerInfoFecha(fObj.apertura);
+            if (infoA) registros.push({ destino: fObj, campo: 'aperturaDate', ...infoA });
+        }
+        if (fObj.cierre) {
+            let infoC = extraerInfoFecha(fObj.cierre);
+            if (infoC) registros.push({ destino: fObj, campo: 'cierreDate', ...infoC });
+        }
+    });
+
+    if (registros.length === 0) return;
+
+    let conAnio = registros.filter(x => x.tieneAnio);
     let anioHoy = new Date().getFullYear();
     let mesHoy = new Date().getMonth();
 
-    let hayFinDeAnio = validas.some(x => x.fecha.getMonth() >= 7); // Ago-Dic
-    let hayInicioDeAnio = validas.some(x => x.fecha.getMonth() <= 1); // Ene-Feb
+    let hayFinDeAnio = registros.some(x => x.fecha.getMonth() >= 7); // Ago-Dic
+    let hayInicioDeAnio = registros.some(x => x.fecha.getMonth() <= 1); // Ene-Feb
     let cruzaAnio = hayFinDeAnio && hayInicioDeAnio;
 
-    let anioBase = conAnio.length > 0
-        ? Math.min(...conAnio.map(x => x.fecha.getFullYear()))
-        : (cruzaAnio && mesHoy <= 2 ? anioHoy - 1 : anioHoy);
+    let anioBase;
+    if (conAnio.length > 0) {
+        anioBase = Math.min(...conAnio.map(x => x.fecha.getFullYear()));
+    } else if (cruzaAnio) {
+        anioBase = mesHoy <= 2 ? anioHoy - 1 : anioHoy;
+    } else if (mesHoy <= 1 && registros.every(x => x.fecha.getMonth() >= 7)) {
+        // En enero/febrero revisando un curso que terminó en oct-dic del año anterior
+        anioBase = anioHoy - 1;
+    } else {
+        anioBase = anioHoy;
+    }
 
     let prevMes = null;
     let anioCorriente = anioBase;
 
-    return validas.map(item => {
+    registros.forEach(item => {
         let f = new Date(item.fecha.getTime());
         if (!item.tieneAnio) {
             let mes = f.getMonth();
             if (cruzaAnio) {
                 f.setFullYear(mes <= 1 ? anioBase + 1 : anioBase);
             } else {
-                if (prevMes !== null && mes < prevMes - 3) {
-                    anioCorriente++;
-                }
+                if (prevMes !== null && mes < prevMes - 3) anioCorriente++;
                 f.setFullYear(anioCorriente);
                 prevMes = mes;
             }
@@ -166,63 +390,35 @@ function resolverAniosCronologicos(listaInfos) {
             anioCorriente = f.getFullYear();
             prevMes = f.getMonth();
         }
-        return f;
+        item.destino[item.campo] = f;
     });
 }
 
-// 🗓️ Clasificación pulida de Ciclo Académico basada en unidades y duración real
 function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFechas) {
     let nom = normalizarTexto(nombreCurso);
     let numUnidades = arregloUnidades ? arregloUnidades.length : 0;
 
-    // 1. Recolección ordenada de fechas (unidades + actividades) con resolución de cambio de año
-    let infosUnidades = [];
-    if (arregloUnidades && arregloUnidades.length > 0) {
-        arregloUnidades.forEach(u => {
-            if (u.inicio) {
-                let infoIni = extraerInfoFecha(u.inicio);
-                if (infoIni) infosUnidades.push({ tipo: 'u_ini', ...infoIni });
-            }
-            if (u.termino && !/cierre del curso/i.test(u.termino)) {
-                let infoFin = extraerInfoFecha(u.termino);
-                if (infoFin) infosUnidades.push({ tipo: 'u_fin', ...infoFin });
-            }
-        });
-    }
-
-    let infosActividades = [];
-    if (mapaActividadFechas) {
-        Object.values(mapaActividadFechas).forEach(fObj => {
-            if (fObj.apertura) {
-                let infoA = extraerInfoFecha(fObj.apertura);
-                if (infoA) infosActividades.push({ tipo: 'act_ini', ...infoA });
-            }
-            if (fObj.cierre) {
-                let infoC = extraerInfoFecha(fObj.cierre);
-                if (infoC) infosActividades.push({ tipo: 'act_fin', ...infoC });
-            }
-        });
-    }
-
-    let todasInfos = [...infosUnidades, ...infosActividades];
-    let fechasResueltas = resolverAniosCronologicos(todasInfos);
-
-    // Separar fechas de inicio de unidades resueltas
     let fechasInicioUnidad = [];
-    let cursor = 0;
-    todasInfos.forEach((inf, idx) => {
-        if (inf.tipo === 'u_ini' && fechasResueltas[idx]) {
-            fechasInicioUnidad.push(fechasResueltas[idx]);
+    let todasFechas = [];
+
+    arregloUnidades.forEach(u => {
+        if (u.inicioDate) {
+            fechasInicioUnidad.push(u.inicioDate);
+            todasFechas.push(u.inicioDate);
         }
-        cursor++;
+        if (u.terminoDate) todasFechas.push(u.terminoDate);
     });
+    Object.values(mapaActividadFechas).forEach(fObj => {
+        if (fObj.aperturaDate) todasFechas.push(fObj.aperturaDate);
+        if (fObj.cierreDate) todasFechas.push(fObj.cierreDate);
+    });
+
     fechasInicioUnidad.sort((a, b) => a - b);
+    todasFechas.sort((a, b) => a - b);
 
-    let todasOrdenadas = [...fechasResueltas].sort((a, b) => a - b);
-    let primeraFecha = fechasInicioUnidad[0] || todasOrdenadas[0] || null;
-    let ultimaFechaConocida = todasOrdenadas.length > 0 ? todasOrdenadas[todasOrdenadas.length - 1] : null;
+    let primeraFecha = fechasInicioUnidad[0] || todasFechas[0] || null;
+    let ultimaFechaConocida = todasFechas.length > 0 ? todasFechas[todasFechas.length - 1] : null;
 
-    // 2. Cálculo de duración promedio por unidad y duración total estimada
     let spanUnidadesDias = 0;
     let duracionPromUnidad = 0;
     if (fechasInicioUnidad.length >= 2) {
@@ -233,14 +429,12 @@ function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFe
     let duracionTotalDias = 0;
     if (primeraFecha && ultimaFechaConocida) {
         let spanBruto = Math.round((ultimaFechaConocida - primeraFecha) / 86400000);
-        // Si la última fecha conocida coincide con el inicio de la última unidad, sumamos la duración estimada de esa última unidad
         let ultimaIniUnidad = fechasInicioUnidad.length > 0 ? fechasInicioUnidad[fechasInicioUnidad.length - 1] : null;
         let proyectadaFin = ultimaIniUnidad
             ? new Date(ultimaIniUnidad.getTime() + ((duracionPromUnidad > 0 ? duracionPromUnidad : 14) * 86400000))
             : ultimaFechaConocida;
         let finFinal = proyectadaFin > ultimaFechaConocida ? proyectadaFin : ultimaFechaConocida;
-        duracionTotalDias = Math.round((finFinal - primeraFecha) / 86400000);
-        if (spanBruto > duracionTotalDias) duracionTotalDias = spanBruto;
+        duracionTotalDias = Math.max(spanBruto, Math.round((finFinal - primeraFecha) / 86400000));
     }
 
     let semanasEst = duracionTotalDias > 0 ? Math.max(1, Math.round(duracionTotalDias / 7)) : null;
@@ -249,37 +443,28 @@ function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFe
         semanasEst ? `~${semanasEst} sem.` : null
     ].filter(Boolean).join(" · ");
 
-    // 3. Reglas explícitas por nombre del curso
     if (/\b(semestral|semestre|anual|taller integrado|practica|seminario|tesis|memoria|proyecto de titulo|16\s*semanas|18\s*semanas|20\s*semanas)\b/i.test(nom)) {
         return { ciclo: "Semestral", detalle: detalleBase || "Por tipo asignatura", duracionDias: duracionTotalDias, duracionPromUnidad };
     }
 
-    // 4. Clasificación sólida por duración y unidades
-    // Un ciclo bimestral dura ~7-9 semanas (49-65 días); una semestral dura ~14-20 semanas (98-140 días).
     let esSemestralPorDuracion =
         duracionTotalDias >= 78 ||
         spanUnidadesDias >= 63 ||
         (duracionPromUnidad >= 21 && numUnidades >= 3) ||
         (numUnidades >= 5 && duracionTotalDias >= 65);
 
-    // Verificación por cruce de meses (1er semestre Mar-Jul / 2do semestre Ago-Ene)
     let esSemestralPorCruceMeses = false;
     if (primeraFecha && ultimaFechaConocida) {
         let mIni = primeraFecha.getMonth();
         let mFin = ultimaFechaConocida.getMonth();
-        if ((mIni === 2 || mIni === 3) && (mFin === 5 || mFin === 6) && duracionTotalDias >= 70) {
-            esSemestralPorCruceMeses = true;
-        }
-        if ((mIni === 7 || mIni === 8) && (mFin === 11 || mFin === 0 || mFin === 1)) {
-            esSemestralPorCruceMeses = true;
-        }
+        if ((mIni === 2 || mIni === 3) && (mFin === 5 || mFin === 6) && duracionTotalDias >= 70) esSemestralPorCruceMeses = true;
+        if ((mIni === 7 || mIni === 8) && (mFin === 11 || mFin === 0 || mFin === 1)) esSemestralPorCruceMeses = true;
     }
 
     if (esSemestralPorDuracion || esSemestralPorCruceMeses) {
         return { ciclo: "Semestral", detalle: detalleBase || "Duración extensa", duracionDias: duracionTotalDias, duracionPromUnidad };
     }
 
-    // 5. Si el nombre indica explícitamente 1er o 2do ciclo
     if (/\b(2do|segundo)\s*ciclo\b|\bciclo\s*2\b/i.test(nom)) {
         return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
     }
@@ -287,38 +472,25 @@ function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFe
         return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
     }
 
-    // 6. Determinación de 1er Ciclo vs 2do Ciclo según fecha de inicio (ambos semestres)
     if (primeraFecha) {
-        let mIni = primeraFecha.getMonth(); // 0=Ene ... 11=Dic
+        let mIni = primeraFecha.getMonth();
         let dIni = primeraFecha.getDate();
 
-        // Primer semestre académico (Marzo - Julio)
-        if (mIni === 2 || (mIni === 3 && dIni <= 20)) {
-            return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        }
-        if ((mIni === 3 && dIni > 20) || mIni === 4 || mIni === 5 || mIni === 6) {
-            return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        }
+        // 1er Semestre (Marzo - Julio)
+        if (mIni === 2 || (mIni === 3 && dIni <= 20)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        if ((mIni === 3 && dIni > 20) || mIni === 4 || mIni === 5 || mIni === 6) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
 
-        // Segundo semestre académico (Agosto - Enero/Febrero)
-        if (mIni === 7 || mIni === 8 || (mIni === 9 && dIni <= 10)) {
-            return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        }
-        if ((mIni === 9 && dIni > 10) || mIni === 10 || mIni === 11 || mIni === 0 || mIni === 1) {
-            return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        }
+        // 2do Semestre (Agosto - Enero/Febrero)
+        if (mIni === 7 || mIni === 8 || (mIni === 9 && dIni <= 10)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        if ((mIni === 9 && dIni > 10) || mIni === 10 || mIni === 11 || mIni === 0 || mIni === 1) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
     }
 
-    // Respaldo final si no hubo fechas pero hay 5+ unidades
-    if (numUnidades >= 5) {
-        return { ciclo: "Semestral", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-    }
+    if (numUnidades >= 5) return { ciclo: "Semestral", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
     return { ciclo: "1er Ciclo", detalle: detalleBase || "Sin fechas", duracionDias: duracionTotalDias, duracionPromUnidad };
 }
 
 function obtenerNumeroUnidad(textoOriginal) {
     let texto = normalizarTexto(textoOriginal);
-    // Prioridad 1: patrón explícito "unidad X", "uX", "modulo X"
     let mExp = texto.match(/\b(?:unidad|modulo|u)\s*(\d+|vi|iv|v|iii|ii|i)\b/);
     if (mExp) {
         let val = mExp[1];
@@ -326,7 +498,6 @@ function obtenerNumeroUnidad(textoOriginal) {
         const romanos = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6 };
         if (romanos[val]) return romanos[val];
     }
-    // Prioridad 2: romano suelto o dígito pequeño (1 a 8)
     if (/\bvi\b/.test(texto)) return 6;
     if (/\bv\b/.test(texto)) return 5;
     if (/\biv\b/.test(texto)) return 4;
@@ -338,13 +509,26 @@ function obtenerNumeroUnidad(textoOriginal) {
     return null;
 }
 
+// 🏷️ Clasificación de tipo de evaluación para ordenar: Foros -> Controles -> Tareas/Sumativas -> Formativas -> Examen Final
+function clasificarTipoEvaluacion(nomNorm, tipoMod) {
+    if (tipoMod === 'forum' || /\bforo\b|sala de clase/i.test(nomNorm)) {
+        return { orden: 1, etiqueta: 'Foro', colorBg: '#f4ecf7', colorTxt: '#6c3483' };
+    }
+    if (/\b(examen|evaluacion final|trabajo final|proyecto final|integracion|integrador|evaluacion integradora)\b/i.test(nomNorm)) {
+        return { orden: 5, etiqueta: 'Final', colorBg: '#fef5e7', colorTxt: '#b9770e' };
+    }
+    if (tipoMod === 'quiz' || /\b(control|cuestionario|quiz|test|prueba)\b/i.test(nomNorm)) {
+        return { orden: 2, etiqueta: 'Control', colorBg: '#ebf5fb', colorTxt: '#1f618d' };
+    }
+    if (/formativ/i.test(nomNorm)) {
+        return { orden: 4, etiqueta: 'Formativa', colorBg: '#f2f4f4', colorTxt: '#566573' };
+    }
+    return { orden: 3, etiqueta: 'Evaluación', colorBg: '#e8f8f5', colorTxt: '#117864' };
+}
+
 function generarNombreCorto(nom, unidad) {
     let limpio = nom.replace(/\s+/g, ' ').trim();
-    let prefijo = unidad ? `[U${unidad}] ` : "";
-    let n = normalizarTexto(limpio);
-
-    // Si ya menciona claramente la unidad, no duplicar prefijo redundante si es largo
-    if (n.includes("formativa") && limpio.length <= 28) return `${prefijo}${limpio}`;
+    let prefijo = unidad ? `U${unidad} · ` : "";
     if (limpio.length > 42) return `${prefijo}${limpio.substring(0, 39)}...`;
     return `${prefijo}${limpio}`;
 }
@@ -363,14 +547,12 @@ function asignarUnidad(nom, idxCol, totalUnidades, actId, mapaActividadUnidad) {
     return (idxCol !== -1 && totalUnidades > 0 && idxCol < totalUnidades) ? idxCol + 1 : (totalUnidades || 1);
 }
 
-// 🔎 Extracción prolija de estructura de unidades y actividades desde /course/view.php
 function extraerEstructuraCurso(dCurso) {
     let mapaActividadUnidad = {};
     let mapaActividadFechas = {};
     let mapaActividadTipo = {};
-    let unidadesMap = {}; // numUnidad -> { numeroUnidad, titulo, inicio, termino, fechasAperturaAct[], fechasCierreAct[] }
+    let unidadesMap = {};
 
-    // Seleccionar secciones sin duplicar nodos anidados
     let secciones = Array.from(dCurso.querySelectorAll('#accordionEx1 > .card'));
     if (secciones.length === 0) {
         secciones = Array.from(dCurso.querySelectorAll('.course-content li.section, .course-content > .section, .topics > li.section'));
@@ -383,13 +565,11 @@ function extraerEstructuraCurso(dCurso) {
         let headerRaw = headerEl ? headerEl.textContent.replace(/\s+/g, ' ').trim() : '';
         let headerNorm = normalizarTexto(headerRaw);
 
-        // Detectar si es sección de presentación / general (sección 0) sin ser unidad
         let esSeccionGeneral = (idxSec === 0 && !/unidad|modulo|\bu\s*1\b/i.test(headerNorm)) ||
             /^(general|bienvenida|informacion|inicio|presentacion|orientacion|recursos generales)\b/i.test(headerNorm);
 
         let esSeccionUnidad = /unidad|modulo|\bu\s*\d+\b|examen|evaluacion final|cierre/i.test(headerNorm);
 
-        // Buscar fecha de disponibilidad de la sección
         let textoEl = sec.querySelector('.availabilityinfo, .section_availability, [data-region="availabilityinfo"], .isrestricted');
         let fechaSeccion = "";
         if (textoEl) {
@@ -399,13 +579,12 @@ function extraerEstructuraCurso(dCurso) {
                 fechaSeccion = match[1].trim();
             } else {
                 let strong = textoEl.querySelector('strong');
-                if (strong && parsearFechaMoodle(strong.textContent)) {
+                if (strong && extraerInfoFecha(strong.textContent)) {
                     fechaSeccion = strong.textContent.trim();
                 }
             }
         }
 
-        // Determinar número de unidad
         let numUnidad = null;
         if (!esSeccionGeneral) {
             let numDetectado = obtenerNumeroUnidad(headerRaw);
@@ -425,6 +604,8 @@ function extraerEstructuraCurso(dCurso) {
                     titulo: headerRaw || `Unidad ${numUnidad}`,
                     inicio: fechaSeccion || "",
                     termino: "",
+                    inicioDate: null,
+                    terminoDate: null,
                     fechasAperturaAct: [],
                     fechasCierreAct: []
                 };
@@ -433,7 +614,6 @@ function extraerEstructuraCurso(dCurso) {
             }
         }
 
-        // Mapear todas las actividades dentro de la sección
         let nodosAct = sec.querySelectorAll('li.activity, .activity-item, .activity, .modtype_quiz, .modtype_assign, .modtype_forum');
         let linksProcesados = new Set();
 
@@ -446,9 +626,7 @@ function extraerEstructuraCurso(dCurso) {
             linksProcesados.add(actId);
 
             mapaActividadTipo[actId] = tipoMod;
-            if (numUnidad !== null) {
-                mapaActividadUnidad[actId] = numUnidad;
-            }
+            if (numUnidad !== null) mapaActividadUnidad[actId] = numUnidad;
 
             let txt = (contenedorTxt || "").replace(/\s+/g, ' ');
             let matchApertura = txt.match(/(?:apertura|abre|disponible desde):\s*([a-z0-9áéíóúñ\s,\/\-]+?\d{1,2}\s+(?:de\s+)?[a-z]{3,12}(?:\s+(?:de\s+)?\d{4})?)/i);
@@ -459,7 +637,9 @@ function extraerEstructuraCurso(dCurso) {
             if (aperturaVal || cierreVal) {
                 mapaActividadFechas[actId] = {
                     apertura: aperturaVal || mapaActividadFechas[actId]?.apertura || null,
-                    cierre: cierreVal || mapaActividadFechas[actId]?.cierre || null
+                    cierre: cierreVal || mapaActividadFechas[actId]?.cierre || null,
+                    aperturaDate: null,
+                    cierreDate: null
                 };
                 if (numUnidad !== null && unidadesMap[numUnidad]) {
                     if (aperturaVal) unidadesMap[numUnidad].fechasAperturaAct.push(aperturaVal);
@@ -475,13 +655,10 @@ function extraerEstructuraCurso(dCurso) {
         sec.querySelectorAll('a[href*="/mod/"]').forEach(a => procesarLink(a, a.closest('li, div')?.textContent || ""));
     });
 
-    // Ordenar unidades numéricamente y completar fechas faltantes
     let arregloUnidades = Object.values(unidadesMap).sort((a, b) => a.numeroUnidad - b.numeroUnidad);
 
     arregloUnidades.forEach(u => {
-        if (!u.inicio && u.fechasAperturaAct.length > 0) {
-            u.inicio = u.fechasAperturaAct[0];
-        }
+        if (!u.inicio && u.fechasAperturaAct.length > 0) u.inicio = u.fechasAperturaAct[0];
     });
 
     for (let idx = 0; idx < arregloUnidades.length; idx++) {
@@ -496,10 +673,12 @@ function extraerEstructuraCurso(dCurso) {
         }
     }
 
+    // Resolver años cronológicos de todas las unidades y actividades en conjunto
+    resolverFechasCurso(arregloUnidades, mapaActividadFechas);
+
     return { arregloUnidades, mapaActividadUnidad, mapaActividadFechas, mapaActividadTipo };
 }
 
-// 📝 Extracción segura de nota desde una celda del libro de calificaciones
 function parsearNotaCelda(celda) {
     if (!celda) return null;
     let inputEl = celda.querySelector('input[type="text"]');
@@ -519,12 +698,75 @@ function parsearNotaCelda(celda) {
     return nota;
 }
 
-function obtenerColorRendimiento(pct, fLimite) {
+// 🚦 Evaluación precisa del estado de plazo de calificación (7 días posteriores al término)
+function evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite) {
     let ahora = new Date();
-    if (fLimite && ahora < fLimite) return pct >= 90 ? '#e8f8f5' : '#ffffff';
-    if (pct < 50) return '#fadbd8';
-    if (pct < 90) return '#fdebd0';
-    return '#e8f8f5';
+
+    if (faltan === 0) {
+        return {
+            codigo: 'completo',
+            atrasada: false,
+            etiqueta: '✅ Al día',
+            colorTextoFaltan: '#27ae60',
+            bgRendimiento: '#e8f8f5',
+            colorBtn: '#27ae60'
+        };
+    }
+
+    if (fInicio && ahora < fInicio) {
+        return {
+            codigo: 'proxima',
+            atrasada: false,
+            etiqueta: '⏳ Aún no inicia',
+            colorTextoFaltan: '#7f8c8d',
+            bgRendimiento: '#f8f9f9',
+            colorBtn: '#7f8c8d'
+        };
+    }
+
+    if (fTermino && ahora <= fTermino) {
+        return {
+            codigo: 'en_curso',
+            atrasada: false,
+            etiqueta: '📘 En curso',
+            colorTextoFaltan: '#2980b9',
+            bgRendimiento: '#ebf5fb',
+            colorBtn: '#3498db'
+        };
+    }
+
+    if (fLimite && ahora <= fLimite) {
+        let diasRestantes = Math.max(1, Math.ceil((fLimite - ahora) / 86400000));
+        return {
+            codigo: 'en_plazo_docente',
+            atrasada: false,
+            etiqueta: `🕒 En plazo (${diasRestantes}d)`,
+            colorTextoFaltan: '#b9770e',
+            bgRendimiento: '#fef9e7',
+            colorBtn: '#d68910'
+        };
+    }
+
+    if (fLimite && ahora > fLimite) {
+        let diasAtraso = Math.max(1, Math.floor((ahora - fLimite) / 86400000));
+        return {
+            codigo: 'vencida',
+            atrasada: true,
+            etiqueta: `🚨 Vencido (+${diasAtraso}d)`,
+            colorTextoFaltan: '#c0392b',
+            bgRendimiento: rendimiento < 50 ? '#fadbd8' : (rendimiento < 90 ? '#fdebd0' : '#e8f8f5'),
+            colorBtn: '#e74c3c'
+        };
+    }
+
+    return {
+        codigo: 'sin_fecha',
+        atrasada: false,
+        etiqueta: '⚪ Sin fecha',
+        colorTextoFaltan: '#566573',
+        bgRendimiento: '#f4f6f7',
+        colorBtn: '#5d6d7e'
+    };
 }
 
 function configurarColorAcceso(pAcceso) {
@@ -549,7 +791,7 @@ window.enviarCorreoSeguro = function(correo, asuntoCod, introCod, detallesCod, e
     window.open(urlMailto, '_self');
 
     navigator.clipboard.writeText(`Para: ${correo}\nAsunto: ${asunto}\n\n${cuerpoTexto}`).then(() => {
-        mostrarToast("📋 Correo abierto y copiado al portapapeles");
+        mostrarToast("📋 Correo docente abierto y copiado al portapapeles");
     }).catch(() => {});
 };
 
@@ -576,12 +818,24 @@ window.enviarCorreoRetencion = function(cursoIdx, estIdx, tipo) {
         cuerpo = `Estimado/a ${est.nombre},\n\nJunto con saludar, nos comunicamos desde la Escuela de Psicología en el marco de nuestro acompañamiento estudiantil, ya que en la asignatura "${curso.nombreCurso}" registra calificaciones iguales o inferiores a 4,5:\n\n${listaNotasTxt}${est.promedio !== null ? `\n(Promedio actual: ${formatearNotaCL(est.promedio)})` : ''}\n\nNuestro objetivo es apoyarle a tiempo para mejorar su desempeño. Por favor cuéntenos si tiene dudas con los contenidos, dificultades con las evaluaciones o si requiere coordinar apoyo con la escuela.\n\nQuedamos atentos a su respuesta.\n\nSaludos cordiales.`;
     }
 
+    // ✅ Registrar envío automáticamente en historial persistente
+    registrarEnvioContacto(curso.idCurso, est, tipo);
+    actualizarBotonRetencionEnTabla(cursoIdx);
+    if (window.__MODAL_RET_ACTUAL__ && window.__MODAL_RET_ACTUAL__.cursoIdx === cursoIdx) {
+        window.__MODAL_RET_ACTUAL__.render();
+    }
+    if (typeof window.__RENDER_RET_GLOBAL__ === 'function') {
+        window.__RENDER_RET_GLOBAL__();
+    }
+
     let urlMailto = `mailto:${est.correo}?subject=${encodeURIComponent(asunto)}&body=${encodeURIComponent(cuerpo)}`;
     window.open(urlMailto, '_self');
 
     navigator.clipboard.writeText(`Para: ${est.correo}\nAsunto: ${asunto}\n\n${cuerpo}`).then(() => {
-        mostrarToast("📧 Correo de retención abierto y copiado al portapapeles");
-    }).catch(() => {});
+        mostrarToast(`✅ Correo enviado/registrado para ${est.nombre}`);
+    }).catch(() => {
+        mostrarToast(`✅ Envío registrado para ${est.nombre}`);
+    });
 };
 
 // =========================================================================
@@ -599,6 +853,11 @@ window.exportarRetencionExcel = function(cursoIdx = null) {
         curso.retencion.enRiesgo.forEach(est => {
             let motivoTxt = est.motivo === 'ambos' ? 'Inactividad + Notas <= 4,5' : (est.motivo === 'inactividad' ? 'Inactividad (>= 7 días)' : 'Notas <= 4,5');
             let detalleNotas = est.notasBajas.map(n => `${n.evalNom}: ${formatearNotaCL(n.nota)}`).join(' | ') || '-';
+            let reg = obtenerRegistroContacto(curso.idCurso, est);
+            let estadoEnvio = (reg && reg.enviado) ? 'Enviado' : 'Pendiente';
+            let fechaEnvio = (reg && reg.ultimoEnvio) ? formatearFechaHora(reg.ultimoEnvio) : '-';
+            let tipoEnvio = (reg && reg.ultimoTipo) ? etiquetaTipoCorreo(reg.ultimoTipo) : '-';
+
             filas.push(`
                 <tr>
                     <td>${escHtml(curso.nombreCurso)}</td>
@@ -610,6 +869,9 @@ window.exportarRetencionExcel = function(cursoIdx = null) {
                     <td>${escHtml(est.acceso)}</td>
                     <td>${est.promedio !== null ? formatearNotaCL(est.promedio) : '-'}</td>
                     <td>${escHtml(detalleNotas)}</td>
+                    <td>${estadoEnvio}</td>
+                    <td>${fechaEnvio}</td>
+                    <td>${tipoEnvio}</td>
                 </tr>
             `);
         });
@@ -633,6 +895,9 @@ window.exportarRetencionExcel = function(cursoIdx = null) {
                     <th>Último Acceso</th>
                     <th>Promedio Actual</th>
                     <th>Evaluaciones <= 4,5</th>
+                    <th>Estado Contacto</th>
+                    <th>Último Correo</th>
+                    <th>Motivo Correo</th>
                 </tr>
             </thead>
             <tbody>${filas.join('')}</tbody>
@@ -646,6 +911,25 @@ window.exportarRetencionExcel = function(cursoIdx = null) {
     a.download = `Retencion_Estudiantil${sufijo}_${new Date().toISOString().split('T')[0]}.xls`;
     a.click();
 };
+
+function renderBadgeContacto(cursoIdx, estIdx, idCurso, est) {
+    let reg = obtenerRegistroContacto(idCurso, est);
+    if (reg && reg.enviado) {
+        let cant = reg.historial ? reg.historial.length : 1;
+        let extra = cant > 1 ? ` (${cant}x)` : '';
+        return `
+            <div style="background:#d4efdf;color:#1e8449;padding:4px 7px;border-radius:6px;font-size:10px;font-weight:bold;margin-bottom:4px;">
+                ✅ Enviado${extra}<br>
+                <span style="font-weight:normal;font-size:9.5px;">${formatearFechaHora(reg.ultimoEnvio)} · ${etiquetaTipoCorreo(reg.ultimoTipo)}</span>
+            </div>
+            <button onclick="window.toggleEstadoContactoRetencion(${cursoIdx}, ${estIdx})" style="background:none;border:1px solid #95a5a6;color:#566573;padding:2px 6px;border-radius:4px;cursor:pointer;font-size:9.5px;">↩️ Desmarcar</button>
+        `;
+    }
+    return `
+        <div style="background:#fef5e7;color:#b9770e;padding:4px 7px;border-radius:6px;font-size:10px;font-weight:bold;margin-bottom:4px;">⏳ Pendiente</div>
+        <button onclick="window.toggleEstadoContactoRetencion(${cursoIdx}, ${estIdx})" style="background:none;border:1px solid #27ae60;color:#1e8449;padding:2px 6px;border-radius:4px;cursor:pointer;font-size:9.5px;">☑️ Marcar enviado</button>
+    `;
+}
 
 function renderBotonesCorreoRetencion(cursoIdx, estIdx, est) {
     if (!est.correo || !est.correo.includes('@')) {
@@ -683,6 +967,7 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
 
     let ret = curso.retencion;
     let filtroActual = 'todos';
+    let filtroContacto = 'todos';
     let busquedaActual = '';
 
     let modalDiv = document.createElement('div');
@@ -690,7 +975,7 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
     modalDiv.style = "position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.6);z-index:100000;display:flex;justify-content:center;align-items:center;font-family:sans-serif;";
 
     modalDiv.innerHTML = `
-        <div style="background:white;border-radius:12px;width:92%;max-width:960px;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 15px 35px rgba(0,0,0,0.3);overflow:hidden;">
+        <div style="background:white;border-radius:12px;width:94%;max-width:1080px;max-height:90vh;display:flex;flex-direction:column;box-shadow:0 15px 35px rgba(0,0,0,0.3);overflow:hidden;">
             <div style="background:linear-gradient(135deg,#922b21,#c0392b);color:white;padding:16px 22px;display:flex;justify-content:space-between;align-items:center;">
                 <div>
                     <h3 style="margin:0;font-size:18px;">🛡️ Alerta de Retención Estudiantil</h3>
@@ -698,37 +983,27 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
                 </div>
                 <div style="display:flex;gap:8px;">
                     <button onclick="window.exportarRetencionExcel(${cursoIdx})" style="background:#27ae60;color:white;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">📥 Excel</button>
-                    <button onclick="document.getElementById('modal-retencion-curso').remove()" style="background:rgba(255,255,255,0.2);color:white;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">✖ Cerrar</button>
+                    <button id="cerrar-modal-ret" style="background:rgba(255,255,255,0.2);color:white;border:none;padding:7px 12px;border-radius:6px;cursor:pointer;font-size:12px;font-weight:bold;">✖ Cerrar</button>
                 </div>
             </div>
 
-            <div style="padding:15px 22px;background:#f8f9fa;border-bottom:1px solid #e1e8ed;">
-                <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:12px;">
-                    <div style="background:white;padding:10px;border-radius:8px;border-left:4px solid #34495e;">
-                        <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">TOTAL EN ALERTA</div>
-                        <div style="font-size:20px;font-weight:bold;color:#2c3e50;">${ret.enRiesgo.length} <span style="font-size:11px;font-weight:normal;color:#7f8c8d;">/ ${ret.totalEstudiantes}</span></div>
-                    </div>
-                    <div style="background:white;padding:10px;border-radius:8px;border-left:4px solid #c0392b;">
-                        <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">CRÍTICO (AMBOS)</div>
-                        <div style="font-size:20px;font-weight:bold;color:#c0392b;">${ret.countAmbos}</div>
-                    </div>
-                    <div style="background:white;padding:10px;border-radius:8px;border-left:4px solid #8e44ad;">
-                        <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO INACTIVIDAD (≥7d)</div>
-                        <div style="font-size:20px;font-weight:bold;color:#8e44ad;">${ret.countInactividad}</div>
-                    </div>
-                    <div style="background:white;padding:10px;border-radius:8px;border-left:4px solid #d35400;">
-                        <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO NOTAS (≤4,5)</div>
-                        <div style="font-size:20px;font-weight:bold;color:#d35400;">${ret.countNotas}</div>
-                    </div>
-                </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="padding:14px 22px;background:#f8f9fa;border-bottom:1px solid #e1e8ed;">
+                <div id="kpis-modal-ret" style="display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:12px;"></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                     <div id="filtros-modal-ret" style="display:flex;gap:6px;flex-wrap:wrap;">
-                        <button data-f="todos" style="padding:6px 11px;border-radius:16px;border:1px solid #2c3e50;background:#2c3e50;color:white;font-size:11px;font-weight:bold;cursor:pointer;">Todos (${ret.enRiesgo.length})</button>
-                        <button data-f="ambos" style="padding:6px 11px;border-radius:16px;border:1px solid #c0392b;background:white;color:#c0392b;font-size:11px;font-weight:bold;cursor:pointer;">🚨 Ambos (${ret.countAmbos})</button>
-                        <button data-f="inactividad" style="padding:6px 11px;border-radius:16px;border:1px solid #8e44ad;background:white;color:#8e44ad;font-size:11px;font-weight:bold;cursor:pointer;">⏰ Sin ingreso ≥7d (${ret.countInactividad + ret.countAmbos})</button>
-                        <button data-f="notas" style="padding:6px 11px;border-radius:16px;border:1px solid #d35400;background:white;color:#d35400;font-size:11px;font-weight:bold;cursor:pointer;">📉 Notas ≤4,5 (${ret.countNotas + ret.countAmbos})</button>
+                        <button data-f="todos" style="padding:6px 10px;border-radius:16px;border:1px solid #2c3e50;background:#2c3e50;color:white;font-size:11px;font-weight:bold;cursor:pointer;">Todos (${ret.enRiesgo.length})</button>
+                        <button data-f="ambos" style="padding:6px 10px;border-radius:16px;border:1px solid #c0392b;background:white;color:#c0392b;font-size:11px;font-weight:bold;cursor:pointer;">🚨 Ambos (${ret.countAmbos})</button>
+                        <button data-f="inactividad" style="padding:6px 10px;border-radius:16px;border:1px solid #8e44ad;background:white;color:#8e44ad;font-size:11px;font-weight:bold;cursor:pointer;">⏰ Sin ingreso ≥7d (${ret.countInactividad + ret.countAmbos})</button>
+                        <button data-f="notas" style="padding:6px 10px;border-radius:16px;border:1px solid #d35400;background:white;color:#d35400;font-size:11px;font-weight:bold;cursor:pointer;">📉 Notas ≤4,5 (${ret.countNotas + ret.countAmbos})</button>
                     </div>
-                    <input id="buscar-est-modal" type="text" placeholder="Buscar estudiante o correo..." style="padding:6px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;width:220px;">
+                    <div style="display:flex;gap:8px;align-items:center;">
+                        <select id="filtro-contacto-modal" style="padding:6px 8px;border:1px solid #bdc3c7;border-radius:6px;font-size:11px;">
+                            <option value="todos">📬 Estado: Todos</option>
+                            <option value="pendientes">⏳ Pendientes de correo</option>
+                            <option value="enviados">✅ Ya contactados</option>
+                        </select>
+                        <input id="buscar-est-modal" type="text" placeholder="Buscar estudiante o correo..." style="padding:6px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;width:200px;">
+                    </div>
                 </div>
             </div>
 
@@ -737,14 +1012,51 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
     `;
     document.body.appendChild(modalDiv);
 
+    document.getElementById('cerrar-modal-ret').onclick = () => {
+        window.__MODAL_RET_ACTUAL__ = null;
+        modalDiv.remove();
+    };
+
     function renderLista() {
+        let enviadosTot = ret.enRiesgo.filter(e => {
+            let r = obtenerRegistroContacto(curso.idCurso, e);
+            return r && r.enviado;
+        }).length;
+        let pendientesTot = ret.enRiesgo.length - enviadosTot;
+
+        document.getElementById('kpis-modal-ret').innerHTML = `
+            <div style="background:white;padding:9px;border-radius:8px;border-left:4px solid #34495e;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">TOTAL EN ALERTA</div>
+                <div style="font-size:19px;font-weight:bold;color:#2c3e50;">${ret.enRiesgo.length} <span style="font-size:11px;font-weight:normal;color:#7f8c8d;">/ ${ret.totalEstudiantes}</span></div>
+            </div>
+            <div style="background:white;padding:9px;border-radius:8px;border-left:4px solid #c0392b;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">CRÍTICO (AMBOS)</div>
+                <div style="font-size:19px;font-weight:bold;color:#c0392b;">${ret.countAmbos}</div>
+            </div>
+            <div style="background:white;padding:9px;border-radius:8px;border-left:4px solid #8e44ad;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO INACTIVIDAD</div>
+                <div style="font-size:19px;font-weight:bold;color:#8e44ad;">${ret.countInactividad}</div>
+            </div>
+            <div style="background:white;padding:9px;border-radius:8px;border-left:4px solid #d35400;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO NOTAS ≤4,5</div>
+                <div style="font-size:19px;font-weight:bold;color:#d35400;">${ret.countNotas}</div>
+            </div>
+            <div style="background:white;padding:9px;border-radius:8px;border-left:4px solid #27ae60;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">CONTACTADOS / PEND.</div>
+                <div style="font-size:19px;font-weight:bold;color:#27ae60;">${enviadosTot} <span style="font-size:12px;color:#b9770e;">/ ${pendientesTot} pend.</span></div>
+            </div>
+        `;
+
         let cont = document.getElementById('lista-retencion-curso');
         let filtrados = ret.enRiesgo
-            .map((est, origIdx) => ({ est, origIdx }))
-            .filter(({ est }) => {
+            .map((est, origIdx) => ({ est, origIdx, reg: obtenerRegistroContacto(curso.idCurso, est) }))
+            .filter(({ est, reg }) => {
                 if (filtroActual === 'ambos' && est.motivo !== 'ambos') return false;
                 if (filtroActual === 'inactividad' && !est.inactivo7) return false;
                 if (filtroActual === 'notas' && !est.tieneNotasBajas) return false;
+                let fueEnviado = !!(reg && reg.enviado);
+                if (filtroContacto === 'pendientes' && fueEnviado) return false;
+                if (filtroContacto === 'enviados' && !fueEnviado) return false;
                 if (busquedaActual) {
                     let q = busquedaActual.toLowerCase();
                     if (!est.nombre.toLowerCase().includes(q) && !est.correo.toLowerCase().includes(q)) return false;
@@ -757,7 +1069,8 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
             return;
         }
 
-        let rowsHtml = filtrados.map(({ est, origIdx }) => {
+        let rowsHtml = filtrados.map(({ est, origIdx, reg }) => {
+            let fueEnviado = !!(reg && reg.enviado);
             let notasHtml = est.notasBajas.length > 0
                 ? est.notasBajas.map(n => `<div style="font-size:11px;color:#a04000;">• ${escHtml(n.evalNom)}: <b>${formatearNotaCL(n.nota)}</b></div>`).join('')
                 : `<span style="font-size:11px;color:#7f8c8d;">Sin notas ≤ 4,5</span>`;
@@ -767,7 +1080,7 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
                 : '';
 
             return `
-                <tr style="border-bottom:1px solid #ecf0f1;">
+                <tr style="border-bottom:1px solid #ecf0f1;background:${fueEnviado ? '#f2fbf5' : 'white'};">
                     <td style="padding:10px;">
                         <div style="font-weight:bold;color:#2c3e50;">👤 ${escHtml(est.nombre)}</div>
                         <div style="font-size:11px;color:#2980b9;">${escHtml(est.correo)}</div>
@@ -775,6 +1088,7 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
                     <td style="padding:10px;text-align:center;">${badgeMotivoRetencion(est.motivo)}</td>
                     <td style="padding:10px;text-align:center;font-size:12px;font-weight:bold;color:${est.inactivo7 ? '#c0392b' : '#27ae60'};">${escHtml(est.acceso)}</td>
                     <td style="padding:10px;">${notasHtml}${promHtml}</td>
+                    <td style="padding:10px;text-align:center;min-width:125px;">${renderBadgeContacto(cursoIdx, origIdx, curso.idCurso, est)}</td>
                     <td style="padding:10px;text-align:center;min-width:140px;">${renderBotonesCorreoRetencion(cursoIdx, origIdx, est)}</td>
                 </tr>
             `;
@@ -788,13 +1102,16 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
                         <th style="padding:9px;text-align:center;">Alerta</th>
                         <th style="padding:9px;text-align:center;">Último Acceso</th>
                         <th style="padding:9px;text-align:left;">Detalle Notas (≤ 4,5)</th>
-                        <th style="padding:9px;text-align:center;">Contactar</th>
+                        <th style="padding:9px;text-align:center;">Estado Contacto</th>
+                        <th style="padding:9px;text-align:center;">Enviar Correo</th>
                     </tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
             </table>
         `;
     }
+
+    window.__MODAL_RET_ACTUAL__ = { cursoIdx, render: renderLista };
 
     modalDiv.querySelectorAll('#filtros-modal-ret button').forEach(btn => {
         btn.addEventListener('click', () => {
@@ -807,6 +1124,11 @@ window.mostrarModalRetencionCurso = function(cursoIdx) {
             btn.style.color = 'white';
             renderLista();
         });
+    });
+
+    document.getElementById('filtro-contacto-modal').addEventListener('change', (e) => {
+        filtroContacto = e.target.value;
+        renderLista();
     });
 
     document.getElementById('buscar-est-modal').addEventListener('input', (e) => {
@@ -839,10 +1161,10 @@ window.mostrarEstudiantesSinNota = function(datosCodificados) {
 };
 
 // =========================================================================
-// 📊 DASHBOARD GLOBAL (CON INDICADORES DE CICLO Y RETENCIÓN)
+// 📊 DASHBOARD GLOBAL
 // =========================================================================
 
-window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
+window.mostrarDashboardModal = function(datosExtraidos) {
     let modalPrev = document.getElementById('modal-dashboard');
     if (modalPrev) modalPrev.remove();
 
@@ -852,13 +1174,13 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
     let cursosForosPendientes = 0;
     let docentesInactivos = 0;
 
-    let totalEvaluaciones = 0;
-    let evaluacionesCalificadas = 0;
+    let totalEvalConPlazoVencido = 0;
+    let evalVencidasAlDia = 0;
     let totalForosEvaluados = 0;
     let forosAtendidos = 0;
 
     let totalAlertasRetencion = 0;
-    let totalRetAmbos = 0;
+    let totalRetContactados = 0;
 
     let ciclosMap = {
         "1er Ciclo": { total: 0, completos: 0, conNotas: 0, conForos: 0, retencion: 0 },
@@ -870,15 +1192,16 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
 
     datosExtraidos.forEach(curso => {
         let ciclo = curso.cicloAsignatura || "Semestral";
-        if (!ciclosMap[ciclo]) {
-            ciclosMap[ciclo] = { total: 0, completos: 0, conNotas: 0, conForos: 0, retencion: 0 };
-        }
+        if (!ciclosMap[ciclo]) ciclosMap[ciclo] = { total: 0, completos: 0, conNotas: 0, conForos: 0, retencion: 0 };
         ciclosMap[ciclo].total++;
 
         if (curso.retencion) {
             totalAlertasRetencion += curso.retencion.enRiesgo.length;
-            totalRetAmbos += curso.retencion.countAmbos;
             ciclosMap[ciclo].retencion += curso.retencion.enRiesgo.length;
+            curso.retencion.enRiesgo.forEach(e => {
+                let r = obtenerRegistroContacto(curso.idCurso, e);
+                if (r && r.enviado) totalRetContactados++;
+            });
         }
 
         let tieneNotasFaltantes = false;
@@ -887,20 +1210,18 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
         let evalPendientesLista = [];
 
         curso.items.forEach(item => {
-            totalEvaluaciones++;
-            if (item.faltan === 0) evaluacionesCalificadas++;
-            if (item.statusForo !== "No aplica") {
+            if (item.estadoPlazo.codigo === 'completo' || item.estadoPlazo.atrasada) {
+                totalEvalConPlazoVencido++;
+                if (item.faltan === 0) evalVencidasAlDia++;
+            }
+            if (item.statusForo !== "No aplica" && !item.statusForo.includes('Aún no inicia')) {
                 totalForosEvaluados++;
                 if (item.statusForo.includes('✅')) forosAtendidos++;
             }
-            if (item.faltan > 0) {
-                let pasoPlazo = true;
-                if (item.fLimite && new Date() < item.fLimite) pasoPlazo = false;
-                if (pasoPlazo) {
-                    tieneNotasFaltantes = true;
-                    notasFaltantesTotalCurso += item.faltan;
-                    evalPendientesLista.push(`${item.colNom} (${item.faltan} sin nota)`);
-                }
+            if (item.estadoPlazo.atrasada) {
+                tieneNotasFaltantes = true;
+                notasFaltantesTotalCurso += item.faltan;
+                evalPendientesLista.push(`${item.colNom} (${item.faltan} sin nota)`);
             }
             if (item.statusForo && item.statusForo.includes('❌ No')) {
                 tieneForoFaltante = true;
@@ -909,20 +1230,11 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
 
         let esInactivo = calcularDiasInactividad(curso.pAcceso) >= 7;
         if (esInactivo) docentesInactivos++;
-        if (tieneNotasFaltantes) {
-            cursosNotasFaltantes++;
-            ciclosMap[ciclo].conNotas++;
-        }
-        if (tieneForoFaltante) {
-            cursosForosPendientes++;
-            ciclosMap[ciclo].conForos++;
-        }
+        if (tieneNotasFaltantes) { cursosNotasFaltantes++; ciclosMap[ciclo].conNotas++; }
+        if (tieneForoFaltante) { cursosForosPendientes++; ciclosMap[ciclo].conForos++; }
 
         let esCompleto = !tieneNotasFaltantes && !tieneForoFaltante && !esInactivo;
-        if (esCompleto) {
-            cursosCompletos++;
-            ciclosMap[ciclo].completos++;
-        }
+        if (esCompleto) { cursosCompletos++; ciclosMap[ciclo].completos++; }
 
         if (tieneNotasFaltantes || tieneForoFaltante || esInactivo) {
             let keyDocente = (curso.pCorreo && curso.pCorreo.includes('@')) ? curso.pCorreo : curso.pNombre;
@@ -948,7 +1260,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
     });
 
     let pctCumplimiento = totalCursos > 0 ? Math.round((cursosCompletos / totalCursos) * 100) : 0;
-    let pctNotasAlDia = totalEvaluaciones > 0 ? Math.round((evaluacionesCalificadas / totalEvaluaciones) * 100) : 100;
+    let pctNotasAlDia = totalEvalConPlazoVencido > 0 ? Math.round((evalVencidasAlDia / totalEvalConPlazoVencido) * 100) : 100;
     let pctForosAlDia = totalForosEvaluados > 0 ? Math.round((forosAtendidos / totalForosEvaluados) * 100) : 100;
 
     let docentesAtrasadosArr = Object.values(docentesAtrasadosMap).map(d => {
@@ -974,7 +1286,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                 <div style="display:flex; gap:15px; font-size:12px; color:#555; flex-wrap:wrap;">
                     <span>📚 Cursos Auditados: <b>${cData.total}</b></span>
                     <span style="color:#27ae60;">✅ Al día: <b>${cData.completos}</b></span>
-                    <span style="color:#e67e22;">⚠️ Faltan Calificaciones: <b>${cData.conNotas}</b></span>
+                    <span style="color:#e67e22;">⚠️ Notas vencidas: <b>${cData.conNotas}</b></span>
                     <span style="color:#c0392b;">💬 Faltan Foros: <b>${cData.conForos}</b></span>
                     <span style="color:#922b21;">🛡️ Alertas Retención: <b>${cData.retencion}</b></span>
                 </div>
@@ -997,7 +1309,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                 <td style="padding:10px; border:1px solid #ddd; text-align:center;">${doc.cursos[0]?.celdaAcciones || '-'}</td>
             </tr>
         `;
-    }).join('') : `<tr><td colspan="5" style="text-align:center; padding:20px; color:#27ae60; font-weight:bold;">🎉 ¡Sin alertas! Todos los docentes están al día.</td></tr>`;
+    }).join('') : `<tr><td colspan="5" style="text-align:center; padding:20px; color:#27ae60; font-weight:bold;">🎉 ¡Sin alertas! Todos los docentes están al día dentro de los plazos.</td></tr>`;
 
     let modalDiv = document.createElement('div');
     modalDiv.id = "modal-dashboard";
@@ -1008,7 +1320,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
             <div style="background:linear-gradient(135deg, #2c3e50, #1a252f); color:white; padding:18px 25px; display:flex; justify-content:space-between; align-items:center;">
                 <div>
                     <h2 style="margin:0; font-size:20px; font-weight:bold;">📊 Dashboard de Control, Ciclos y Retención</h2>
-                    <p style="margin:4px 0 0 0; font-size:12px; opacity:0.8;">Monitoreo analítico global (1er Ciclo, 2do Ciclo y Semestral)</p>
+                    <p style="margin:4px 0 0 0; font-size:12px; opacity:0.8;">Solo contabiliza atrasos docentes una vez cumplida la semana posterior al cierre de la evaluación</p>
                 </div>
                 <button onclick="document.getElementById('modal-dashboard').remove()" style="background:#e74c3c; color:white; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; font-weight:bold; font-size:13px;">❌ Cerrar</button>
             </div>
@@ -1023,7 +1335,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                         <div style="font-size:24px; font-weight:bold; color:#27ae60; margin-top:4px;">${cursosCompletos} (${pctCumplimiento}%)</div>
                     </div>
                     <div style="background:white; padding:14px; border-radius:10px; border-left:5px solid #e67e22; box-shadow:0 2px 8px rgba(0,0,0,0.05);">
-                        <span style="font-size:10px; color:#7f8c8d; font-weight:bold; text-transform:uppercase;">Pendiente Notas</span>
+                        <span style="font-size:10px; color:#7f8c8d; font-weight:bold; text-transform:uppercase;">Notas Vencidas</span>
                         <div style="font-size:24px; font-weight:bold; color:#e67e22; margin-top:4px;">${cursosNotasFaltantes}</div>
                     </div>
                     <div style="background:white; padding:14px; border-radius:10px; border-left:5px solid #c0392b; box-shadow:0 2px 8px rgba(0,0,0,0.05);">
@@ -1035,19 +1347,19 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                         <div style="font-size:24px; font-weight:bold; color:#8e44ad; margin-top:4px;">${docentesInactivos}</div>
                     </div>
                     <div style="background:white; padding:14px; border-radius:10px; border-left:5px solid #922b21; box-shadow:0 2px 8px rgba(0,0,0,0.05);">
-                        <span style="font-size:10px; color:#7f8c8d; font-weight:bold; text-transform:uppercase;">Alertas Retención</span>
-                        <div style="font-size:24px; font-weight:bold; color:#922b21; margin-top:4px;">${totalAlertasRetencion} <span style="font-size:11px;font-weight:normal;color:#c0392b;">(${totalRetAmbos} crít.)</span></div>
+                        <span style="font-size:10px; color:#7f8c8d; font-weight:bold; text-transform:uppercase;">Retención (Contact.)</span>
+                        <div style="font-size:24px; font-weight:bold; color:#922b21; margin-top:4px;">${totalAlertasRetencion} <span style="font-size:11px;font-weight:normal;color:#27ae60;">(${totalRetContactados} ✅)</span></div>
                     </div>
                 </div>
 
                 <div style="display:grid; grid-template-columns: 1fr 1fr; gap:20px; margin-bottom:25px;">
                     <div style="background:white; padding:18px; border-radius:10px; box-shadow:0 2px 8px rgba(0,0,0,0.05);">
-                        <h4 style="margin:0 0 10px 0; color:#2c3e50; font-size:14px;">📝 Cobertura Global de Calificaciones</h4>
-                        <div style="font-size:22px; font-weight:bold; color:#2980b9; margin-bottom:8px;">${pctNotasAlDia}% de Actividades Evaluadas</div>
+                        <h4 style="margin:0 0 10px 0; color:#2c3e50; font-size:14px;">📝 Cumplimiento de Plazo de Calificaciones</h4>
+                        <div style="font-size:22px; font-weight:bold; color:#2980b9; margin-bottom:8px;">${pctNotasAlDia}% al Día</div>
                         <div style="background:#e0e0e0; border-radius:6px; height:10px; overflow:hidden;">
                             <div style="background:#2980b9; width:${pctNotasAlDia}%; height:100%;"></div>
                         </div>
-                        <p style="font-size:11px; color:#7f8c8d; margin:8px 0 0 0;">${evaluacionesCalificadas} de ${totalEvaluaciones} evaluaciones totales se encuentran 100% calificadas.</p>
+                        <p style="font-size:11px; color:#7f8c8d; margin:8px 0 0 0;">${evalVencidasAlDia} de ${totalEvalConPlazoVencido} evaluaciones con plazo docente cumplido están 100% calificadas.</p>
                     </div>
                     <div style="background:white; padding:18px; border-radius:10px; box-shadow:0 2px 8px rgba(0,0,0,0.05);">
                         <h4 style="margin:0 0 10px 0; color:#2c3e50; font-size:14px;">💬 Cobertura de Moderación en Foros</h4>
@@ -1055,7 +1367,7 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                         <div style="background:#e0e0e0; border-radius:6px; height:10px; overflow:hidden;">
                             <div style="background:#8e44ad; width:${pctForosAlDia}%; height:100%;"></div>
                         </div>
-                        <p style="font-size:11px; color:#7f8c8d; margin:8px 0 0 0;">${forosAtendidos} de ${totalForosEvaluados} foros evaluados registran respuestas del docente.</p>
+                        <p style="font-size:11px; color:#7f8c8d; margin:8px 0 0 0;">${forosAtendidos} de ${totalForosEvaluados} foros ya iniciados registran respuestas del docente.</p>
                     </div>
                 </div>
 
@@ -1072,8 +1384,8 @@ window.mostrarDashboardModal = function(datosExtraidos, esBusquedaEstudiante) {
                                 <tr style="background:#2c3e50; color:white;">
                                     <th style="padding:10px; text-align:left;">Docente</th>
                                     <th style="padding:10px; text-align:center;">Último Acceso</th>
-                                    <th style="padding:10px; text-align:left;">Asignaturas y Pendientes</th>
-                                    <th style="padding:10px; text-align:center;">Total Sin Nota</th>
+                                    <th style="padding:10px; text-align:left;">Asignaturas y Pendientes Vencidos</th>
+                                    <th style="padding:10px; text-align:center;">Total Sin Nota (Venc.)</th>
                                     <th style="padding:10px; text-align:center;">Acciones Recomendadas</th>
                                 </tr>
                             </thead>
@@ -1138,7 +1450,7 @@ async function ejecutarExtractor(estudianteObjetivo){
 
             let linkAsignatura = `<a href="https://e-campus.uniacc.cl/course/view.php?id=${ids[i]}" target="_blank" style="color:#2980b9; text-decoration:none;">${escHtml(nombreCurso)}</a>`;
 
-            // 1. PARTICIPANTES: Docente + Mapa completo de estudiantes (para Retención)
+            // 1. PARTICIPANTES
             let pNombre="No asignado", pCorreo="No disponible", pAcceso="Nunca ha ingresado", pId=null;
             let estudiantesPorId = {};
             let estudiantesPorNombre = {};
@@ -1217,7 +1529,7 @@ async function ejecutarExtractor(estudianteObjetivo){
             let cicloAsignatura = resCiclo.ciclo;
             let detalleCiclo = resCiclo.detalle;
 
-            // 3. SELECCIÓN PROLIJA DE EVALUACIONES DEL LIBRO DE CALIFICACIONES
+            // 3. SELECCIÓN Y ORDENAMIENTO DE EVALUACIONES POR TIPO -> UNIDAD
             let filaMaestra = Array.from(d.querySelectorAll('table tr')).find(f =>
                 (f.textContent || "").includes("Nombre / Apellido") || (f.textContent || "").includes("Dirección de correo")
             );
@@ -1227,7 +1539,6 @@ async function ejecutarExtractor(estudianteObjetivo){
                 const modsEvaluables = new Set(['assign', 'quiz', 'forum', 'workshop', 'lti', 'hvp', 'turnitintooltwo', 'lesson', 'scorm']);
 
                 Array.from(filaMaestra.cells).forEach((celda, idx) => {
-                    // Excluir columnas de totales de categoría/curso por clase Moodle
                     if (celda.classList.contains('cat') || celda.classList.contains('course') || celda.classList.contains('range')) return;
 
                     let nom = (celda.textContent || "")
@@ -1272,6 +1583,7 @@ async function ejecutarExtractor(estudianteObjetivo){
 
                     if (esPorMod || esPorPalabra) {
                         let unidadAsignada = asignarUnidad(nom, colValidas.length, arregloUnidades.length, actId, mapaActividadUnidad);
+                        let tipoInfo = clasificarTipoEvaluacion(nomNorm, tipoMod);
                         colValidas.push({
                             idx: idx,
                             nom: nom,
@@ -1280,35 +1592,67 @@ async function ejecutarExtractor(estudianteObjetivo){
                             actId: actId,
                             tipoMod: tipoMod,
                             esFormativa: /formativ/i.test(nomNorm),
-                            unidadAsignada: unidadAsignada
+                            unidadAsignada: unidadAsignada,
+                            tipoInfo: tipoInfo
                         });
                     }
                 });
 
                 let filasDatos = d.querySelectorAll('table tbody tr');
 
-                // 🎯 REGLA PROLIJA DE FORMATIVAS POR UNIDAD:
-                // Si una unidad tiene evaluaciones sumativas/no-formativas, se descartan las formativas de ESA unidad
-                // (a menos que ya tengan notas ingresadas). Si una unidad solo tiene formativa, se conserva.
                 let unidadesConSumativa = new Set(colValidas.filter(c => !c.esFormativa).map(c => c.unidadAsignada));
                 colValidas = colValidas.filter(col => {
                     if (!col.esFormativa) return true;
                     if (!unidadesConSumativa.has(col.unidadAsignada)) return true;
-                    // Verificar si la formativa fue efectivamente calificada
-                    let tieneAlgunaNota = false;
                     for (let row of filasDatos) {
                         if (row.querySelector('a[href*="user/view.php"], a[href*="user/profile.php"]')) {
-                            if (parsearNotaCelda(row.cells[col.idx]) !== null) {
-                                tieneAlgunaNota = true;
-                                break;
-                            }
+                            if (parsearNotaCelda(row.cells[col.idx]) !== null) return true;
                         }
                     }
-                    return tieneAlgunaNota;
+                    return false;
                 });
 
-                // Ordenar prolijamente por unidad ascendente manteniendo orden de aparición dentro de la unidad
-                colValidas.sort((a, b) => (a.unidadAsignada - b.unidadAsignada) || (a.idx - b.idx));
+                // 🎯 ORDENAMIENTO POR TIPO DE EVALUACIÓN Y LUEGO POR UNIDAD
+                // Ej: Foros (U1, U2, U3...) -> Controles (U1, U2, U3...) -> Evaluaciones/Tareas (U1, U2...) -> Formativas -> Examen Final
+                colValidas.sort((a, b) =>
+                    (a.tipoInfo.orden - b.tipoInfo.orden) ||
+                    (a.unidadAsignada - b.unidadAsignada) ||
+                    (a.idx - b.idx)
+                );
+
+                // Helper interno para calcular fechas reales (con año cronológico ya resuelto)
+                const resolverPlazosColumna = (col) => {
+                    let uObj = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
+                    let actFechas = col.actId ? mapaActividadFechas[col.actId] : null;
+
+                    let fIniTexto = (actFechas && actFechas.apertura) || (uObj && uObj.inicio) || "No especificada";
+                    let fFinTexto = (actFechas && actFechas.cierre) || (uObj && uObj.termino) || "Cierre del curso";
+
+                    let fInicio = (actFechas && actFechas.aperturaDate) || (uObj && uObj.inicioDate) || null;
+                    let fTermino = null;
+
+                    if (actFechas && actFechas.cierreDate) {
+                        fTermino = finDeDia(actFechas.cierreDate);
+                    } else if (uObj && uObj.terminoDate) {
+                        fTermino = finDeDia(uObj.terminoDate);
+                    } else if (fInicio) {
+                        let durUnit = resCiclo.duracionPromUnidad >= 7
+                            ? Math.round(resCiclo.duracionPromUnidad)
+                            : (cicloAsignatura === "Semestral" ? 28 : 14);
+                        let estFin = new Date(fInicio.getTime() + (durUnit * 86400000));
+                        fTermino = finDeDia(estFin);
+                    }
+
+                    // Plazo docente: 7 días completos posteriores al término de la evaluación
+                    let fLimite = fTermino ? new Date(fTermino.getTime() + (7 * 86400000)) : null;
+
+                    let lineaLimite = fLimite
+                        ? `<br><span style="color:#5d6d7e;font-size:10px;"><b>Límite docente:</b> ${formatearFechaCorta(fLimite)}</span>`
+                        : '';
+                    let fechasStr = `<b>Inicio:</b> ${escHtml(fIniTexto)}<br><b>Término:</b> ${escHtml(fFinTexto)}${lineaLimite}`;
+
+                    return { fInicio, fTermino, fLimite, fechasStr, textoTermino: fFinTexto };
+                };
 
                 if(esBusquedaEstudiante){
                     let filaEstudiante = Array.from(filasDatos).find(row =>
@@ -1320,32 +1664,25 @@ async function ejecutarExtractor(estudianteObjetivo){
                         for(let col of colValidas){
                             let notaNum = parsearNotaCelda(filaEstudiante.cells[col.idx]);
                             let notaTexto = notaNum !== null ? formatearNotaCL(notaNum) : "-";
-
-                            let uObj = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
-                            let fechaAperturaEsp = col.actId && mapaActividadFechas[col.actId] ? mapaActividadFechas[col.actId].apertura : null;
-                            let fechaCierreEsp = col.actId && mapaActividadFechas[col.actId] ? mapaActividadFechas[col.actId].cierre : null;
-                            let fIniTexto = fechaAperturaEsp || (uObj ? uObj.inicio : null);
-                            let fInicioObj = parsearFechaMoodle(fIniTexto);
+                            let { fInicio, fechasStr } = resolverPlazosColumna(col);
 
                             let statusForo = "No aplica";
                             if(col.tipoMod === 'forum' || /foro/i.test(col.nom)) {
-                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicioObj);
+                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicio);
                             }
 
                             let nombreCorto = generarNombreCorto(col.nom, col.unidadAsignada);
-                            let fechasStr = "No especificada";
-                            if (fechaCierreEsp) {
-                                let fIni = fechaAperturaEsp || (uObj && uObj.inicio ? uObj.inicio : "No especificada");
-                                fechasStr = `<b>Inicio:</b> ${escHtml(fIni)}<br><b>Término:</b> ${escHtml(fechaCierreEsp)}`;
-                            } else if (uObj && (uObj.inicio || uObj.termino)) {
-                                fechasStr = `<b>Inicio:</b> ${escHtml(uObj.inicio || "No especificada")}<br><b>Término:</b> ${escHtml(uObj.termino || "Cierre del curso")}`;
-                            }
-                            cursoObj.items.push({ colNom: nombreCorto, statusForo, notaTexto, fechasStr });
+                            cursoObj.items.push({
+                                colNom: nombreCorto,
+                                tipoInfo: col.tipoInfo,
+                                statusForo,
+                                notaTexto,
+                                fechasStr
+                            });
                         }
                         if(cursoObj.items.length > 0) datosExtraidos.push(cursoObj);
                     }
                 } else {
-                    // 4. RECORRIDO DE EVALUACIONES + CÁLCULO DE NOTAS PARA RETENCIÓN ESTUDIANTIL
                     let filasAImprimir = [];
 
                     for(let col of colValidas){
@@ -1370,7 +1707,6 @@ async function ejecutarExtractor(estudianteObjetivo){
                                 faltan++;
                                 estudiantesSinNota.push(nombreEst);
                             } else {
-                                // Registrar nota en ficha de retención del estudiante
                                 let estReg = (uidEst && estudiantesPorId[uidEst]) || estudiantesPorNombre[normalizarTexto(nombreEst)];
                                 if(!estReg) {
                                     let matchMailFila = row.innerHTML.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,6}/);
@@ -1399,65 +1735,34 @@ async function ejecutarExtractor(estudianteObjetivo){
                         });
 
                         if(totalAlumnos > 0){
-                            let uObj = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
-                            let fechaAperturaEsp = col.actId && mapaActividadFechas[col.actId] ? mapaActividadFechas[col.actId].apertura : null;
-                            let fechaCierreEsp = col.actId && mapaActividadFechas[col.actId] ? mapaActividadFechas[col.actId].cierre : null;
-
-                            let fIniTexto = fechaAperturaEsp || (uObj ? uObj.inicio : null);
-                            let fInicioObj = parsearFechaMoodle(fIniTexto);
+                            let { fInicio, fTermino, fLimite, fechasStr, textoTermino } = resolverPlazosColumna(col);
 
                             let statusForo = "No aplica";
                             if(col.tipoMod === 'forum' || /foro/i.test(col.nom)) {
-                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicioObj);
+                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicio);
                             }
 
-                            let fechasStr = "No especificada";
-                            let textoTermino = "Cierre del curso";
-                            let fLimite = null;
-
-                            if (fechaCierreEsp) {
-                                let fIni = fechaAperturaEsp || (uObj && uObj.inicio ? uObj.inicio : "No especificada");
-                                fechasStr = `<b>Inicio:</b> ${escHtml(fIni)}<br><b>Término:</b> ${escHtml(fechaCierreEsp)}`;
-                                textoTermino = fechaCierreEsp;
-                                let fTerminoObj = parsearFechaMoodle(fechaCierreEsp);
-                                if (fTerminoObj) fLimite = new Date(fTerminoObj.getTime() + (7 * 86400000));
-                            } else if (uObj) {
-                                fechasStr = `<b>Inicio:</b> ${escHtml(uObj.inicio || "No especificada")}<br><b>Término:</b> ${escHtml(uObj.termino || "Cierre del curso")}`;
-                                textoTermino = uObj.termino;
-                                let totalUn = arregloUnidades.length;
-                                let esUnidadFinal = (col.unidadAsignada === totalUn);
-                                let esExamenFinal = /final|proyecto|integraci|examen/i.test(col.nom);
-
-                                if (esUnidadFinal || esExamenFinal || /cierre del curso/i.test(textoTermino)) {
-                                    let fInicioObjUnit = parsearFechaMoodle(uObj.inicio);
-                                    if (fInicioObjUnit) {
-                                        let durUnit = resCiclo.duracionPromUnidad > 0
-                                            ? Math.round(resCiclo.duracionPromUnidad)
-                                            : (cicloAsignatura === "Semestral" ? 28 : 14);
-                                        fLimite = new Date(fInicioObjUnit.getTime() + ((durUnit + 7) * 86400000));
-                                    }
-                                } else {
-                                    let fTermino = parsearFechaMoodle(textoTermino);
-                                    if (fTermino) fLimite = new Date(fTermino.getTime() + (7 * 86400000));
-                                }
-                            }
+                            let rendimiento = Math.round((totalAlumnos - faltan) / totalAlumnos * 100);
+                            let estadoPlazo = evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite);
 
                             filasAImprimir.push({
                                 colNom: nombreCorto,
+                                tipoInfo: col.tipoInfo,
                                 unidad: col.unidadAsignada,
                                 statusForo: statusForo,
                                 faltan: faltan,
                                 totalAlumnos: totalAlumnos,
-                                rendimiento: Math.round((totalAlumnos - faltan) / totalAlumnos * 100),
+                                rendimiento: rendimiento,
                                 fechasStr: fechasStr,
                                 textoTermino: textoTermino,
                                 estudiantesSinNota: estudiantesSinNota,
-                                fLimite: fLimite
+                                fLimite: fLimite,
+                                estadoPlazo: estadoPlazo
                             });
                         }
                     }
 
-                    // 5. CONSOLIDAR ALERTAS DE RETENCIÓN DEL CURSO
+                    // CONSOLIDAR RETENCIÓN DEL CURSO
                     let enRiesgo = [];
                     let countAmbos = 0, countInactividad = 0, countNotas = 0;
 
@@ -1469,21 +1774,14 @@ async function ejecutarExtractor(estudianteObjetivo){
                         est.tieneNotasBajas = est.notasBajas.length > 0 || (est.promedio !== null && est.promedio <= UMBRAL_NOTA_BAJA);
 
                         if (est.inactivo7 && est.tieneNotasBajas) {
-                            est.motivo = 'ambos';
-                            countAmbos++;
-                            enRiesgo.push(est);
+                            est.motivo = 'ambos'; countAmbos++; enRiesgo.push(est);
                         } else if (est.inactivo7) {
-                            est.motivo = 'inactividad';
-                            countInactividad++;
-                            enRiesgo.push(est);
+                            est.motivo = 'inactividad'; countInactividad++; enRiesgo.push(est);
                         } else if (est.tieneNotasBajas) {
-                            est.motivo = 'notas';
-                            countNotas++;
-                            enRiesgo.push(est);
+                            est.motivo = 'notas'; countNotas++; enRiesgo.push(est);
                         }
                     });
 
-                    // Ordenar por severidad: primero "ambos", luego mayor inactividad / menor promedio
                     const pesoMotivo = { ambos: 3, inactividad: 2, notas: 1 };
                     enRiesgo.sort((a, b) => {
                         if (pesoMotivo[b.motivo] !== pesoMotivo[a.motivo]) return pesoMotivo[b.motivo] - pesoMotivo[a.motivo];
@@ -1516,11 +1814,8 @@ async function ejecutarExtractor(estudianteObjetivo){
                             retencion: retencionCurso
                         };
 
-                        let cursoFaltanNotas = filasAImprimir.some(item => {
-                            if(item.faltan === 0) return false;
-                            if(item.fLimite && new Date() < item.fLimite) return false;
-                            return true;
-                        });
+                        // Solo se consideran pendientes de notas las evaluaciones con plazo docente VENCIDO
+                        let cursoFaltanNotas = filasAImprimir.some(item => item.estadoPlazo.atrasada);
                         let cursoFaltaForo = filasAImprimir.some(item => item.statusForo.includes('❌ No'));
                         let sinAcceso7Dias = calcularDiasInactividad(pAcceso) >= 7;
 
@@ -1531,32 +1826,46 @@ async function ejecutarExtractor(estudianteObjetivo){
                         let tieneNotasParaTodoPendiente = false;
 
                         filasAImprimir.forEach(item => {
-                            if(item.faltan > 0) {
-                                let pasoPlazo = !(item.fLimite && new Date() < item.fLimite);
-                                if(pasoPlazo) {
-                                    let textoLinea = `\n - ${item.colNom}: faltan ${item.faltan} estudiante${item.faltan > 1 ? 's' : ''}`;
-                                    resumenNotasFaltantes += textoLinea;
-                                    if(!/formativa/i.test(item.colNom)) {
-                                        resumenNotasTodoPendiente += textoLinea;
-                                        tieneNotasParaTodoPendiente = true;
-                                    }
+                            if(item.estadoPlazo.atrasada) {
+                                let textoLinea = `\n - ${item.colNom}: faltan ${item.faltan} estudiante${item.faltan > 1 ? 's' : ''}`;
+                                resumenNotasFaltantes += textoLinea;
+                                if(item.tipoInfo.etiqueta !== 'Formativa') {
+                                    resumenNotasTodoPendiente += textoLinea;
+                                    tieneNotasParaTodoPendiente = true;
                                 }
                             }
                         });
 
                         let arrayBotones = [];
 
-                        // 🛡️ BOTÓN DE RETENCIÓN POR ASIGNATURA (siempre visible, alerta visual si > 0)
+                        // Botón de Retención por asignatura (muestra pendientes de contactar)
                         let nAlertas = retencionCurso.enRiesgo.length;
-                        let bgRet = nAlertas === 0 ? '#27ae60' : (retencionCurso.countAmbos > 0 ? '#922b21' : '#d35400');
-                        let txtRet = nAlertas === 0 ? '🛡️ Retención (0)' : `🛡️ Retención (${nAlertas})`;
-                        arrayBotones.push(`<button onclick="window.mostrarModalRetencionCurso(${cursoIdx})" style="display:inline-block;width:115px;padding:6px;background:${bgRet};color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">${txtRet}</button>`);
+                        let nEnviados = retencionCurso.enRiesgo.filter(e => {
+                            let reg = obtenerRegistroContacto(ids[i], e);
+                            return reg && reg.enviado;
+                        }).length;
+                        let nPendientes = nAlertas - nEnviados;
+
+                        let bgRet = '#27ae60';
+                        let txtRet = '🛡️ Retención (0)';
+                        if (nAlertas > 0) {
+                            if (nPendientes === 0) {
+                                bgRet = '#27ae60';
+                                txtRet = `🛡️ Retención (${nAlertas} ✅)`;
+                            } else {
+                                bgRet = retencionCurso.countAmbos > 0 ? '#922b21' : '#d35400';
+                                txtRet = nEnviados > 0
+                                    ? `🛡️ Ret. (${nPendientes} pend./${nAlertas})`
+                                    : `🛡️ Retención (${nAlertas})`;
+                            }
+                        }
+                        arrayBotones.push(`<button id="btn-ret-curso-${cursoIdx}" onclick="window.mostrarModalRetencionCurso(${cursoIdx})" style="display:inline-block;width:120px;padding:6px;background:${bgRet};color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">${txtRet}</button>`);
                         arrayBotones.push(`<div style="height:4px; border-bottom:1px dashed #ccc; margin-bottom:4px;"></div>`);
 
                         let listaPendientesMaestra = [];
                         if(sinAcceso7Dias) listaPendientesMaestra.push("- Regularizar su acceso a la plataforma (registra alerta de inactividad).");
                         if(cursoFaltaForo) listaPendientesMaestra.push("- Participación, respuesta o moderación en los foros de discusión.");
-                        if(tieneNotasParaTodoPendiente) listaPendientesMaestra.push("- Ingreso de calificaciones pendientes en el libro de notas (plazo de revisión cumplido).");
+                        if(tieneNotasParaTodoPendiente) listaPendientesMaestra.push("- Ingreso de calificaciones pendientes en el libro de notas (plazo de 7 días cumplido).");
 
                         let enc = s => encodeURIComponent(s).replace(/'/g, "%27");
                         let safeCorreo = enc(pCorreo);
@@ -1568,30 +1877,30 @@ async function ejecutarExtractor(estudianteObjetivo){
                             let explicacion = enc(tieneNotasParaTodoPendiente ? `\n\n${textoExplicacionCeros}` : '');
                             let despedida = enc(`\n\nLe recordamos la importancia de mantener estas actividades al día para el correcto seguimiento de nuestros estudiantes.\n\nQuedo atento/a ante cualquier duda o inconveniente técnico.\n\nSaludos cordiales.`);
 
-                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjTodo}', '${intro}', '${detalles}', '${explicacion}', '${despedida}')" style="display:inline-block;width:115px;padding:6px;background:#34495e;color:white;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;border:1px solid #2c3e50;cursor:pointer;">✉️ Todo Pendiente</button>`);
+                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjTodo}', '${intro}', '${detalles}', '${explicacion}', '${despedida}')" style="display:inline-block;width:120px;padding:6px;background:#34495e;color:white;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;border:1px solid #2c3e50;cursor:pointer;">✉️ Todo Pendiente</button>`);
                         }
                         if(cursoFaltanNotas && pCorreo.includes('@')) {
                             let subjNotas = enc(`Pendiente ingreso de calificaciones - ${nombreCurso}`);
-                            let intro = enc(`Estimado/a ${pNombre},\n\nJunto con saludar, le escribo para recordarle que existen calificaciones pendientes por ingresar en la asignatura ${nombreCurso}:`);
+                            let intro = enc(`Estimado/a ${pNombre},\n\nJunto con saludar, le escribo para recordarle que existen calificaciones con plazo vencido pendientes por ingresar en la asignatura ${nombreCurso}:`);
                             let detalles = enc(`\n${resumenNotasFaltantes}`);
                             let explicacion = enc(`\n\n${textoExplicacionCeros}`);
                             let despedida = enc(`\n\nQuedo atento/a ante cualquier duda o problema con la plataforma.\n\nSaludos cordiales.`);
 
-                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjNotas}', '${intro}', '${detalles}', '${explicacion}', '${despedida}')" style="display:inline-block;width:115px;padding:6px;background:#e67e22;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Faltan Notas</button>`);
+                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjNotas}', '${intro}', '${detalles}', '${explicacion}', '${despedida}')" style="display:inline-block;width:120px;padding:6px;background:#e67e22;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Faltan Notas</button>`);
                         }
                         if(cursoFaltaForo && pCorreo.includes('@')) {
                             let subjForo = enc(`Pendiente participación en foros - ${nombreCurso}`);
                             let intro = enc(`Estimado/a ${pNombre},\n\nJunto con saludar, le escribo para recordarle que se encuentra pendiente su participación/moderación en los foros de la asignatura ${nombreCurso}.`);
                             let despedida = enc(`\n\nQuedo atento/a ante cualquier duda o problema con la plataforma.\n\nSaludos cordiales.`);
 
-                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjForo}', '${intro}', '', '', '${despedida}')" style="display:inline-block;width:115px;padding:6px;background:#c0392b;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Falta Foro</button>`);
+                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjForo}', '${intro}', '', '', '${despedida}')" style="display:inline-block;width:120px;padding:6px;background:#c0392b;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Falta Foro</button>`);
                         }
                         if(sinAcceso7Dias && pCorreo.includes('@')) {
                             let subjAcceso = enc(`Alerta de inactividad - ${nombreCurso}`);
                             let intro = enc(`Estimado/a ${pNombre},\n\nJunto con saludar, le escribo debido a que el sistema registra que no ha ingresado a la plataforma por 7 días o más en la asignatura ${nombreCurso}.\n\nLe recordamos la importancia de mantener una revisión constante para el buen desarrollo del curso.`);
                             let despedida = enc(`\n\nQuedo atento/a ante cualquier inconveniente técnico o personal.\n\nSaludos cordiales.`);
 
-                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjAcceso}', '${intro}', '', '', '${despedida}')" style="display:inline-block;width:115px;padding:6px;background:#8e44ad;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Sin Acceso</button>`);
+                            arrayBotones.push(`<button onclick="window.enviarCorreoSeguro('${safeCorreo}', '${subjAcceso}', '${intro}', '', '', '${despedida}')" style="display:inline-block;width:120px;padding:6px;background:#8e44ad;color:white;border:none;border-radius:4px;font-size:11px;font-weight:bold;text-align:center;cursor:pointer;">✉️ Sin Acceso</button>`);
                         }
 
                         cursoObj.celdaAcciones = arrayBotones.join('<div style="height:5px;"></div>');
@@ -1609,12 +1918,23 @@ async function ejecutarExtractor(estudianteObjetivo){
 
     window.__DATOS_AUDITORIA__ = datosExtraidos;
 
-    let totalAlertasGlobal = esBusquedaEstudiante ? 0 : datosExtraidos.reduce((s, c) => s + (c.retencion ? c.retencion.enRiesgo.length : 0), 0);
+    let totalAlertasGlobal = 0;
+    let totalPendientesGlobal = 0;
+    if (!esBusquedaEstudiante) {
+        datosExtraidos.forEach(c => {
+            if (!c.retencion) return;
+            c.retencion.enRiesgo.forEach(e => {
+                totalAlertasGlobal++;
+                let reg = obtenerRegistroContacto(c.idCurso, e);
+                if (!reg || !reg.enviado) totalPendientesGlobal++;
+            });
+        });
+    }
 
     let barraPestanas = esBusquedaEstudiante ? '' : `
         <div style="display:flex;gap:8px;margin-bottom:14px;border-bottom:2px solid #dfe6e9;padding-bottom:8px;">
             <button id="tabAuditoria" style="padding:10px 18px;background:#27ae60;color:white;border:none;border-radius:6px 6px 0 0;cursor:pointer;font-weight:bold;font-size:13px;">📋 Auditoría Docente y Evaluaciones</button>
-            <button id="tabRetencion" style="padding:10px 18px;background:#ecf0f1;color:#922b21;border:1px solid #d5dbdb;border-radius:6px 6px 0 0;cursor:pointer;font-weight:bold;font-size:13px;">🛡️ Retención Estudiantil (${totalAlertasGlobal} alertas)</button>
+            <button id="tabRetencion" style="padding:10px 18px;background:#ecf0f1;color:#922b21;border:1px solid #d5dbdb;border-radius:6px 6px 0 0;cursor:pointer;font-weight:bold;font-size:13px;">🛡️ Retención Estudiantil (${totalPendientesGlobal} pend. / ${totalAlertasGlobal} alertas)</button>
         </div>
     `;
 
@@ -1631,7 +1951,7 @@ async function ejecutarExtractor(estudianteObjetivo){
 
     let titulosColumnas = esBusquedaEstudiante
         ? ['Asignatura', 'Ciclo', 'Docente', 'Fechas Homologadas', 'Evaluación', 'Nota']
-        : ['Asignatura', 'Ciclo', 'Docente', 'Correo', 'Último Acceso', 'Acciones Consolidadas', 'Fechas Homologadas', 'Evaluación', '¿Docente Participó?', 'Faltan', 'Alumnos', 'Rendimiento', 'Detalle'];
+        : ['Asignatura', 'Ciclo', 'Docente', 'Correo', 'Último Acceso', 'Acciones Consolidadas', 'Fechas Homologadas', 'Evaluación (por Tipo)', '¿Docente Participó?', 'Faltan', 'Alumnos', 'Rendimiento / Plazo', 'Detalle'];
 
     let theadCompleto = `
     <thead style='background:${esBusquedaEstudiante?'#2980b9':'#27ae60'};color:white;position:sticky;top:0;z-index:10;'>
@@ -1646,9 +1966,9 @@ async function ejecutarExtractor(estudianteObjetivo){
 
     let contenedorRetencionGlobal = esBusquedaEstudiante ? '' : `
         <div id="vista-retencion" style="display:none;">
-            <div id="kpis-retencion-global" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:15px;"></div>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;background:#f8f9fa;padding:12px;border-radius:8px;border:1px solid #dfe6e9;align-items:center;">
-                <select id="retFiltroCurso" style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;max-width:300px;">
+            <div id="kpis-retencion-global" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px;margin-bottom:14px;"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;background:#f8f9fa;padding:12px;border-radius:8px;border:1px solid #dfe6e9;align-items:center;">
+                <select id="retFiltroCurso" style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;max-width:260px;">
                     <option value="">📚 Todas las asignaturas</option>
                     ${datosExtraidos.map((c, idx) => `<option value="${idx}">${escHtml(c.nombreCurso)} (${c.retencion.enRiesgo.length})</option>`).join('')}
                 </select>
@@ -1660,11 +1980,18 @@ async function ejecutarExtractor(estudianteObjetivo){
                 </select>
                 <select id="retFiltroMotivo" style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;">
                     <option value="">🚨 Todos los motivos</option>
-                    <option value="ambos">🚨 Crítico: Ambos (Inactividad + Notas)</option>
+                    <option value="ambos">🚨 Crítico: Ambos</option>
                     <option value="inactividad">⏰ Inactividad (≥ 7 días)</option>
                     <option value="notas">📉 Notas bajas (≤ 4,5)</option>
                 </select>
-                <input id="retFiltroTexto" type="text" placeholder="Buscar estudiante, correo o docente..." style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;flex-grow:1;min-width:220px;">
+                <select id="retFiltroContacto" style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;">
+                    <option value="">📬 Estado: Todos</option>
+                    <option value="pendientes">⏳ Pendientes de correo</option>
+                    <option value="enviados">✅ Ya contactados</option>
+                </select>
+                <input id="retFiltroTexto" type="text" placeholder="Buscar estudiante, correo o docente..." style="padding:7px 10px;border:1px solid #bdc3c7;border-radius:6px;font-size:12px;flex-grow:1;min-width:190px;">
+                <button onclick="window.respaldarHistorialCorreos()" title="Descargar respaldo del registro de envíos" style="padding:7px 10px;background:#34495e;color:white;border:none;border-radius:6px;cursor:pointer;font-size:11px;font-weight:bold;">💾 Respaldar</button>
+                <button onclick="window.importarHistorialCorreos()" title="Cargar respaldo del registro de envíos" style="padding:7px 10px;background:#7f8c8d;color:white;border:none;border-radius:6px;cursor:pointer;font-size:11px;font-weight:bold;">📂 Cargar</button>
             </div>
             <div style="overflow-x:auto;max-height:70vh;border:1px solid #bdc3c7;border-radius:6px;">
                 <table id="tablaRetencionGlobal" style="border-collapse:collapse;width:100%;font-size:12px;">
@@ -1675,6 +2002,7 @@ async function ejecutarExtractor(estudianteObjetivo){
                             <th style="padding:10px;border:1px solid #7b241c;text-align:center;">Motivo Alerta</th>
                             <th style="padding:10px;border:1px solid #7b241c;text-align:center;">Último Acceso</th>
                             <th style="padding:10px;border:1px solid #7b241c;text-align:left;">Notas ≤ 4,5 / Promedio</th>
+                            <th style="padding:10px;border:1px solid #7b241c;text-align:center;">Estado Contacto</th>
                             <th style="padding:10px;border:1px solid #7b241c;text-align:center;">Enviar Correo</th>
                         </tr>
                     </thead>
@@ -1701,7 +2029,7 @@ async function ejecutarExtractor(estudianteObjetivo){
     document.querySelectorAll('.filtro-col').forEach(input => input.addEventListener('input', renderTabla));
 
     const btnDash = document.getElementById('btnDashboard');
-    if (btnDash) btnDash.onclick = () => window.mostrarDashboardModal(datosExtraidos, esBusquedaEstudiante);
+    if (btnDash) btnDash.onclick = () => window.mostrarDashboardModal(datosExtraidos);
 
     const btnExpRet = document.getElementById('btnExportarRetGlobal');
     if (btnExpRet) btnExpRet.onclick = () => window.exportarRetencionExcel(null);
@@ -1722,7 +2050,6 @@ async function ejecutarExtractor(estudianteObjetivo){
         };
     }
 
-    // Cambio de pestañas Auditoría <-> Retención
     if (!esBusquedaEstudiante) {
         const tabAud = document.getElementById('tabAuditoria');
         const tabRet = document.getElementById('tabRetencion');
@@ -1743,18 +2070,21 @@ async function ejecutarExtractor(estudianteObjetivo){
             renderRetencionGlobal();
         };
 
-        ['retFiltroCurso', 'retFiltroCiclo', 'retFiltroMotivo', 'retFiltroTexto'].forEach(id => {
+        ['retFiltroCurso', 'retFiltroCiclo', 'retFiltroMotivo', 'retFiltroContacto', 'retFiltroTexto'].forEach(id => {
             document.getElementById(id).addEventListener(id === 'retFiltroTexto' ? 'input' : 'change', renderRetencionGlobal);
         });
+
+        window.__RENDER_RET_GLOBAL__ = renderRetencionGlobal;
     }
 
     function renderRetencionGlobal() {
         let fCurso = document.getElementById('retFiltroCurso').value;
         let fCiclo = document.getElementById('retFiltroCiclo').value;
         let fMotivo = document.getElementById('retFiltroMotivo').value;
+        let fContacto = document.getElementById('retFiltroContacto').value;
         let fTexto = document.getElementById('retFiltroTexto').value.toLowerCase().trim();
 
-        let totAmbos = 0, totInact = 0, totNotas = 0, cursosConAlerta = 0;
+        let totAmbos = 0, totInact = 0, totNotas = 0, totEnviados = 0, totPendientes = 0;
         let filasHtml = [];
 
         datosExtraidos.forEach((curso, cursoIdx) => {
@@ -1762,11 +2092,15 @@ async function ejecutarExtractor(estudianteObjetivo){
             if (fCurso !== "" && String(cursoIdx) !== fCurso) return;
             if (fCiclo && curso.cicloAsignatura !== fCiclo) return;
 
-            let alertasCursoVisibles = 0;
             curso.retencion.enRiesgo.forEach((est, estIdx) => {
                 if (fMotivo === 'ambos' && est.motivo !== 'ambos') return;
                 if (fMotivo === 'inactividad' && !est.inactivo7) return;
                 if (fMotivo === 'notas' && !est.tieneNotasBajas) return;
+
+                let reg = obtenerRegistroContacto(curso.idCurso, est);
+                let fueEnviado = !!(reg && reg.enviado);
+                if (fContacto === 'pendientes' && fueEnviado) return;
+                if (fContacto === 'enviados' && !fueEnviado) return;
 
                 if (fTexto) {
                     let matchTxt = est.nombre.toLowerCase().includes(fTexto) ||
@@ -1776,10 +2110,11 @@ async function ejecutarExtractor(estudianteObjetivo){
                     if (!matchTxt) return;
                 }
 
-                alertasCursoVisibles++;
                 if (est.motivo === 'ambos') totAmbos++;
                 else if (est.motivo === 'inactividad') totInact++;
                 else totNotas++;
+
+                if (fueEnviado) totEnviados++; else totPendientes++;
 
                 let notasDetalle = est.notasBajas.length > 0
                     ? est.notasBajas.map(n => `<div style="font-size:11px;color:#a04000;">• ${escHtml(n.evalNom)}: <b>${formatearNotaCL(n.nota)}</b></div>`).join('')
@@ -1789,8 +2124,10 @@ async function ejecutarExtractor(estudianteObjetivo){
                     ? `<div style="font-size:11px;margin-top:3px;color:${est.promedio <= UMBRAL_NOTA_BAJA ? '#c0392b' : '#2c3e50'};"><b>Prom:</b> ${formatearNotaCL(est.promedio)}</div>`
                     : '';
 
+                let bgFila = fueEnviado ? '#f2fbf5' : (est.motivo === 'ambos' ? '#fdf2f2' : 'white');
+
                 filasHtml.push(`
-                    <tr style="border-bottom:1px solid #dfe6e9;background:${est.motivo === 'ambos' ? '#fdf2f2' : 'white'};">
+                    <tr style="border-bottom:1px solid #dfe6e9;background:${bgFila};">
                         <td style="padding:9px;border:1px solid #dfe6e9;">
                             <b>${curso.linkAsignatura}</b><br>
                             <span style="font-size:10px;color:#7f8c8d;">${escHtml(curso.cicloAsignatura)} · Doc: ${escHtml(curso.pNombre)}</span>
@@ -1802,40 +2139,44 @@ async function ejecutarExtractor(estudianteObjetivo){
                         <td style="padding:9px;border:1px solid #dfe6e9;text-align:center;">${badgeMotivoRetencion(est.motivo)}</td>
                         <td style="padding:9px;border:1px solid #dfe6e9;text-align:center;font-weight:bold;color:${est.inactivo7 ? '#c0392b' : '#27ae60'};">${escHtml(est.acceso)}</td>
                         <td style="padding:9px;border:1px solid #dfe6e9;">${notasDetalle}${promHtml}</td>
+                        <td style="padding:9px;border:1px solid #dfe6e9;text-align:center;min-width:125px;">${renderBadgeContacto(cursoIdx, estIdx, curso.idCurso, est)}</td>
                         <td style="padding:9px;border:1px solid #dfe6e9;text-align:center;min-width:145px;">${renderBotonesCorreoRetencion(cursoIdx, estIdx, est)}</td>
                     </tr>
                 `);
             });
-            if (alertasCursoVisibles > 0) cursosConAlerta++;
         });
 
         let totalVis = totAmbos + totInact + totNotas;
         document.getElementById('kpis-retencion-global').innerHTML = `
-            <div style="background:white;padding:12px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #2c3e50;">
-                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">TOTAL ALERTAS FILTRADAS</div>
-                <div style="font-size:22px;font-weight:bold;color:#2c3e50;">${totalVis}</div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #2c3e50;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">TOTAL ALERTAS</div>
+                <div style="font-size:21px;font-weight:bold;color:#2c3e50;">${totalVis}</div>
             </div>
-            <div style="background:white;padding:12px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #c0392b;">
-                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">CRÍTICO (AMBOS MOTIVOS)</div>
-                <div style="font-size:22px;font-weight:bold;color:#c0392b;">${totAmbos}</div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #b9770e;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">⏳ PENDIENTES CORREO</div>
+                <div style="font-size:21px;font-weight:bold;color:#b9770e;">${totPendientes}</div>
             </div>
-            <div style="background:white;padding:12px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #8e44ad;">
-                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO INACTIVIDAD (≥ 7 DÍAS)</div>
-                <div style="font-size:22px;font-weight:bold;color:#8e44ad;">${totInact}</div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #27ae60;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">✅ YA CONTACTADOS</div>
+                <div style="font-size:21px;font-weight:bold;color:#27ae60;">${totEnviados}</div>
             </div>
-            <div style="background:white;padding:12px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #d35400;">
-                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">SOLO NOTAS (≤ 4,5)</div>
-                <div style="font-size:22px;font-weight:bold;color:#d35400;">${totNotas}</div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #c0392b;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">CRÍTICO (AMBOS)</div>
+                <div style="font-size:21px;font-weight:bold;color:#c0392b;">${totAmbos}</div>
             </div>
-            <div style="background:white;padding:12px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #2980b9;">
-                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">ASIGNATURAS CON ALERTA</div>
-                <div style="font-size:22px;font-weight:bold;color:#2980b9;">${cursosConAlerta}</div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #8e44ad;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">INACTIVIDAD (≥7d)</div>
+                <div style="font-size:21px;font-weight:bold;color:#8e44ad;">${totInact}</div>
+            </div>
+            <div style="background:white;padding:11px;border-radius:8px;border:1px solid #e1e8ed;border-left:5px solid #d35400;">
+                <div style="font-size:10px;color:#7f8c8d;font-weight:bold;">NOTAS (≤4,5)</div>
+                <div style="font-size:21px;font-weight:bold;color:#d35400;">${totNotas}</div>
             </div>
         `;
 
         document.querySelector('#tablaRetencionGlobal tbody').innerHTML = filasHtml.length > 0
             ? filasHtml.join('')
-            : `<tr><td colspan="6" style="text-align:center;padding:30px;color:#27ae60;font-weight:bold;">🎉 No hay estudiantes en alerta de retención con los filtros actuales.</td></tr>`;
+            : `<tr><td colspan="7" style="text-align:center;padding:30px;color:#27ae60;font-weight:bold;">🎉 No hay estudiantes en alerta de retención con los filtros actuales.</td></tr>`;
     }
 
     function renderTabla(){
@@ -1847,12 +2188,13 @@ async function ejecutarExtractor(estudianteObjetivo){
             let curso = datosExtraidos[i];
 
             let itemsFiltrados = curso.items.filter(item => {
+                let evalBuscable = `${item.tipoInfo?.etiqueta || ''} ${item.colNom}`.toLowerCase();
                 if(esBusquedaEstudiante) {
                     if(inputs[0] && !curso.nombreCurso.toLowerCase().includes(inputs[0])) return false;
                     if(inputs[1] && !curso.cicloAsignatura.toLowerCase().includes(inputs[1])) return false;
                     if(inputs[2] && !curso.pNombre.toLowerCase().includes(inputs[2])) return false;
                     if(inputs[3] && !item.fechasStr.toLowerCase().includes(inputs[3])) return false;
-                    if(inputs[4] && !(item.colNom + " " + item.statusForo).toLowerCase().includes(inputs[4])) return false;
+                    if(inputs[4] && !(evalBuscable + " " + item.statusForo).toLowerCase().includes(inputs[4])) return false;
                     if(inputs[5] && !item.notaTexto.toLowerCase().includes(inputs[5])) return false;
                     return true;
                 } else {
@@ -1862,11 +2204,11 @@ async function ejecutarExtractor(estudianteObjetivo){
                     if(inputs[3] && !curso.pCorreo.toLowerCase().includes(inputs[3])) return false;
                     if(inputs[4] && !curso.pAcceso.toLowerCase().includes(inputs[4])) return false;
                     if(inputs[6] && !item.fechasStr.toLowerCase().includes(inputs[6])) return false;
-                    if(inputs[7] && !item.colNom.toLowerCase().includes(inputs[7])) return false;
+                    if(inputs[7] && !evalBuscable.includes(inputs[7])) return false;
                     if(inputs[8] && !item.statusForo.toLowerCase().includes(inputs[8])) return false;
                     if(inputs[9] && !item.faltan.toString().includes(inputs[9])) return false;
                     if(inputs[10] && !item.totalAlumnos.toString().includes(inputs[10])) return false;
-                    if(inputs[11] && !(item.rendimiento+"%").includes(inputs[11])) return false;
+                    if(inputs[11] && !(`${item.rendimiento}% ${item.estadoPlazo.etiqueta}`).toLowerCase().includes(inputs[11])) return false;
                     return true;
                 }
             });
@@ -1885,6 +2227,10 @@ async function ejecutarExtractor(estudianteObjetivo){
                 for(let k = 0; k < itemsFiltrados.length; k++){
                     let it = itemsFiltrados[k];
                     let estiloSeparador = k === 0 ? 'border-top: 3.5px solid #95a5a6;' : '';
+                    let badgeTipo = it.tipoInfo
+                        ? `<span style="display:inline-block;padding:2px 6px;border-radius:4px;background:${it.tipoInfo.colorBg};color:${it.tipoInfo.colorTxt};font-size:10px;font-weight:bold;margin-right:5px;">${escHtml(it.tipoInfo.etiqueta)}</span>`
+                        : '';
+
                     html += `<tr style='background-color:${bg};'>`;
                     if(k === 0) {
                         if(esBusquedaEstudiante) {
@@ -1902,20 +2248,24 @@ async function ejecutarExtractor(estudianteObjetivo){
                     }
                     if(esBusquedaEstudiante) {
                         html += `<td style='padding:10px;border:1px solid #bdc3c7;${estiloSeparador} font-size:11px;'>${it.fechasStr}</td>
-                                 <td style='padding:10px;border:1px solid #bdc3c7;${estiloSeparador}'>${escHtml(it.colNom)} ${it.statusForo!=='No aplica'&&!it.statusForo.includes('No')?`(${it.statusForo})`:''}</td>
+                                 <td style='padding:10px;border:1px solid #bdc3c7;${estiloSeparador}'>${badgeTipo}${escHtml(it.colNom)} ${it.statusForo!=='No aplica'&&!it.statusForo.includes('No')?`(${it.statusForo})`:''}</td>
                                  <td style='padding:10px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;font-weight:bold;'>${escHtml(it.notaTexto)}</td></tr>`;
                     } else {
-                        let bgRendimiento = obtenerColorRendimiento(it.rendimiento, it.fLimite);
+                        let ep = it.estadoPlazo;
                         let safeEstudiantes = encodeURIComponent(it.estudiantesSinNota.join('||')).replace(/'/g, "%27");
                         let btnDetalle = it.faltan > 0
-                            ? `<button onclick="window.mostrarEstudiantesSinNota('${safeEstudiantes}')" style="padding:4px 8px; background:#e74c3c; color:white; border:none; border-radius:4px; cursor:pointer; font-size:10px; font-weight:bold;">Ver Alumnos</button>`
-                            : `<span style="color:#7f8c8d;font-size:10px;">Completo</span>`;
+                            ? `<button onclick="window.mostrarEstudiantesSinNota('${safeEstudiantes}')" style="padding:4px 8px; background:${ep.colorBtn}; color:white; border:none; border-radius:4px; cursor:pointer; font-size:10px; font-weight:bold;">Ver Alumnos</button>`
+                            : `<span style="color:#27ae60;font-size:10px;font-weight:bold;">✅ Completo</span>`;
+
                         html += `<td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}font-size:11px;'>${it.fechasStr}</td>
-                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}'>${escHtml(it.colNom)}</td>
+                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}'>${badgeTipo}${escHtml(it.colNom)}</td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;'>${it.statusForo}</td>
-                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;font-weight:bold;color:${it.faltan>0?"#c0392b":"#27ae60"};'>${it.faltan}</td>
+                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;font-weight:bold;color:${ep.colorTextoFaltan};'>${it.faltan}</td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;'>${it.totalAlumnos}</td>
-                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;font-weight:bold;background-color:${bgRendimiento};'>${it.rendimiento}%</td>
+                                 <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;background-color:${ep.bgRendimiento};'>
+                                     <div style="font-weight:bold;color:${ep.colorTextoFaltan};">${it.rendimiento}%</div>
+                                     <div style="font-size:10px;color:${ep.colorTextoFaltan};margin-top:2px;">${ep.etiqueta}</div>
+                                 </td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;'>${btnDetalle}</td>
                                  </tr>`;
                     }
@@ -1923,6 +2273,9 @@ async function ejecutarExtractor(estudianteObjetivo){
             }
         }
         document.querySelector('#tablaAuditoria tbody').innerHTML = html;
+        if (!esBusquedaEstudiante) {
+            datosExtraidos.forEach((_, idx) => actualizarBotonRetencionEnTabla(idx));
+        }
     }
 
     renderTabla();
