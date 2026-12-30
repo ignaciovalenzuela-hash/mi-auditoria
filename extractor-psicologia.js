@@ -4,17 +4,17 @@ const ids=[55853, 55901, 55933, 55854, 55902, 55934, 55855, 55903, 55935, 55856,
 const coloresPastel=['#ffffff', '#f8fafc'];
 const UMBRAL_INACTIVIDAD_ESTUDIANTE = 7; // Días sin ingreso para alerta de retención
 const UMBRAL_NOTA_BAJA = 4.5;            // Nota igual o inferior para alerta de retención
+const PLAZO_DOCENTE_DIAS = 7;            // Plazo máximo de ingreso de notas: 1 semana
 const STORAGE_KEY_CORREOS = 'revisor_ecampus_historial_correos_v1';
 
-// Estado global en memoria para modales y actualizaciones en vivo
+// Estado global en memoria
 window.__DATOS_AUDITORIA__ = [];
 window.__MODAL_RET_ACTUAL__ = null;
 window.__RENDER_RET_GLOBAL__ = null;
 
-// 🛑 RESGUARDO DE RED: Función para pausar la ejecución de peticiones
+// 🛑 RESGUARDO DE RED
 const esperar = ms => new Promise(res => setTimeout(res, ms));
 
-// 🛑 RESGUARDO DE SISTEMA: Fetch con protección contra caídas de red, tiempo límite y control de tasa
 async function fetchSeguro(url, maxReintentos = 3) {
     for (let i = 0; i < maxReintentos; i++) {
         try {
@@ -62,6 +62,51 @@ function formatearNotaCL(num) {
     return Number(num).toFixed(1).replace('.', ',');
 }
 
+// =========================================================================
+// 📅 UTILIDADES DE FECHA SEGURAS (SIN DESFASE POR CAMBIO DE HORA)
+// =========================================================================
+
+const MESES_LARGO = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const MAPA_MESES = {
+    enero: 0, ene: 0,
+    febrero: 1, feb: 1,
+    marzo: 2, mar: 2,
+    abril: 3, abr: 3,
+    mayo: 4, may: 4,
+    junio: 5, jun: 5,
+    julio: 6, jul: 6,
+    agosto: 7, ago: 7,
+    septiembre: 8, setiembre: 8, sep: 8, sept: 8, set: 8,
+    octubre: 9, oct: 9,
+    noviembre: 10, nov: 10,
+    diciembre: 11, dic: 11
+};
+const REGEX_MESES = "(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|sept|ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)";
+
+function inicioDeDia(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return null;
+    return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 0, 0, 0, 0);
+}
+
+function finDeDia(dateObj) {
+    if (!dateObj || isNaN(dateObj.getTime())) return null;
+    return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 23, 59, 59, 999);
+}
+
+function sumarDias(dateObj, dias, alFinalDelDia = false) {
+    if (!dateObj || isNaN(dateObj.getTime())) return null;
+    return alFinalDelDia
+        ? new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate() + dias, 23, 59, 59, 999)
+        : new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate() + dias, 0, 0, 0, 0);
+}
+
+function diffDiasCalendario(fechaA, fechaB) {
+    if (!fechaA || !fechaB) return 0;
+    let utcA = Date.UTC(fechaA.getFullYear(), fechaA.getMonth(), fechaA.getDate());
+    let utcB = Date.UTC(fechaB.getFullYear(), fechaB.getMonth(), fechaB.getDate());
+    return Math.round((utcA - utcB) / 86400000);
+}
+
 function formatearFechaCorta(dateObj) {
     if (!dateObj || isNaN(dateObj.getTime())) return "";
     let d = String(dateObj.getDate()).padStart(2, '0');
@@ -81,24 +126,83 @@ function formatearFechaHora(isoStr) {
     return `${d}/${m} ${hh}:${mm}`;
 }
 
+// Extrae una fecha válida de cualquier texto en español (solo coincide con meses reales o dd/mm)
+function extraerInfoFecha(texto, anioDefecto = null) {
+    if (!texto || /cierre del curso|no especificada/i.test(texto)) return null;
+    let t = texto.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    let anioBase = anioDefecto || new Date().getFullYear();
+
+    // 1. Formato textual: "18 de agosto de 2026", "18 agosto 2026", "18 ago"
+    let reTxt = new RegExp(`\\b(\\d{1,2})\\s*(?:de\\s+)?(${REGEX_MESES})\\.?(?:\\s*(?:de\\s+|del\\s+)?(20\\d{2}))?\\b`, 'i');
+    let matchTxt = t.match(reTxt);
+    if (matchTxt) {
+        let dia = parseInt(matchTxt[1], 10);
+        let mesIdx = MAPA_MESES[matchTxt[2].toLowerCase()];
+        if (mesIdx !== undefined && dia >= 1 && dia <= 31) {
+            let tieneAnio = !!matchTxt[3];
+            let anio = tieneAnio ? parseInt(matchTxt[3], 10) : anioBase;
+            return { fecha: new Date(anio, mesIdx, dia, 0, 0, 0, 0), tieneAnio, textoLimpio: `${dia} de ${MESES_LARGO[mesIdx]}${tieneAnio ? ' de ' + anio : ''}` };
+        }
+    }
+
+    // 2. Formato numérico: "18/08/2026", "18-08-26", "18/08"
+    let matchNum = t.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b/);
+    if (matchNum) {
+        let dia = parseInt(matchNum[1], 10);
+        let mes = parseInt(matchNum[2], 10) - 1;
+        if (mes >= 0 && mes <= 11 && dia >= 1 && dia <= 31) {
+            let tieneAnio = !!matchNum[3];
+            let anio = tieneAnio
+                ? (matchNum[3].length === 2 ? 2000 + parseInt(matchNum[3], 10) : parseInt(matchNum[3], 10))
+                : anioBase;
+            return { fecha: new Date(anio, mes, dia, 0, 0, 0, 0), tieneAnio, textoLimpio: `${dia} de ${MESES_LARGO[mes]}${tieneAnio ? ' de ' + anio : ''}` };
+        }
+    }
+
+    return null;
+}
+
+// Extrae rango de fechas si una unidad dice "Del 18 al 31 de agosto" o "18/08 al 31/08" o "18 de agosto al 2 de septiembre"
+function extraerRangoFechasTexto(texto) {
+    if (!texto) return { inicio: null, termino: null };
+    let t = texto.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, ' ');
+
+    // Caso 1: "del 18 al 31 de agosto (de 2026)"
+    let reMismoMes = new RegExp(`\\b(?:del?\\s+)?(\\d{1,2})\\s*(?:al|a|hasta|\\-|–)\\s*(\\d{1,2})\\s*(?:de\\s+)?(${REGEX_MESES})\\.?(?:\\s*(?:de\\s+|del\\s+)?(20\\d{2}))?\\b`, 'i');
+    let m1 = t.match(reMismoMes);
+    if (m1) {
+        let d1 = parseInt(m1[1], 10), d2 = parseInt(m1[2], 10);
+        let mesStr = m1[3], anioStr = m1[4] ? ` de ${m1[4]}` : '';
+        if (d1 >= 1 && d1 <= 31 && d2 >= 1 && d2 <= 31) {
+            return {
+                inicio: `${d1} de ${mesStr}${anioStr}`,
+                termino: `${d2} de ${mesStr}${anioStr}`
+            };
+        }
+    }
+
+    // Caso 2: dos fechas separadas por "al", "hasta", "-", "–"
+    let reDosFechas = new RegExp(`(\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?)\\s*(?:al|a\\b|hasta|\\-|–)\\s*(?:el\\s+)?(\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?)`, 'i');
+    let m2 = t.match(reDosFechas);
+    if (m2) {
+        return { inicio: m2[1].trim(), termino: m2[2].trim() };
+    }
+
+    return { inicio: null, termino: null };
+}
+
 // =========================================================================
 // 🗂️ REGISTRO PERSISTENTE DE CORREOS ENVIADOS (localStorage)
 // =========================================================================
 
 function cargarHistorialCorreos() {
-    try {
-        return JSON.parse(localStorage.getItem(STORAGE_KEY_CORREOS) || '{}');
-    } catch (e) {
-        return {};
-    }
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY_CORREOS) || '{}'); }
+    catch (e) { return {}; }
 }
 
 function guardarHistorialCorreos(mapa) {
-    try {
-        localStorage.setItem(STORAGE_KEY_CORREOS, JSON.stringify(mapa));
-    } catch (e) {
-        console.error("No se pudo guardar en localStorage", e);
-    }
+    try { localStorage.setItem(STORAGE_KEY_CORREOS, JSON.stringify(mapa)); }
+    catch (e) { console.error("No se pudo guardar en localStorage", e); }
 }
 
 function claveContactoEstudiante(idCurso, est) {
@@ -173,7 +277,6 @@ function actualizarBotonRetencionEnTabla(cursoIdx) {
         btn.style.background = bgRet;
         btn.textContent = txtRet;
     }
-    // Actualizar texto de pestaña global de retención
     let tabRet = document.getElementById('tabRetencion');
     if (tabRet) {
         let totAll = 0, pendAll = 0;
@@ -257,7 +360,7 @@ window.importarHistorialCorreos = function() {
 };
 
 // =========================================================================
-// ⏱️ FECHAS, CICLOS Y PLAZOS (CON RESOLUCIÓN CRONOLÓGICA DE CAMBIO DE AÑO)
+// ⏱️ INACTIVIDAD, ESTRUCTURA DE UNIDADES, FECHAS DE EVALUACIÓN Y PLAZOS
 // =========================================================================
 
 function calcularDiasInactividad(txtAcceso) {
@@ -286,156 +389,280 @@ function calcularDiasInactividad(txtAcceso) {
     return totalDias;
 }
 
-function extraerInfoFecha(texto, anioDefecto = null) {
-    if (!texto || /cierre del curso|no especificada/i.test(texto)) return null;
-    let t = texto.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    let anioBase = anioDefecto || new Date().getFullYear();
+// Extrae apertura y cierre/entrega desde un fragmento de texto o nodo de actividad Moodle
+function extraerFechasDesdeTextoActividad(textoCrudo) {
+    if (!textoCrudo) return { apertura: null, cierre: null };
+    let txt = textoCrudo.replace(/\s+/g, ' ').trim();
+    let apertura = null, cierre = null;
 
-    let matchNum = t.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\b/);
-    if (matchNum) {
-        let dia = parseInt(matchNum[1], 10);
-        let mes = parseInt(matchNum[2], 10) - 1;
-        let tieneAnio = !!matchNum[3];
-        let anio = tieneAnio ? (matchNum[3].length === 2 ? 2000 + parseInt(matchNum[3], 10) : parseInt(matchNum[3], 10)) : anioBase;
-        if (mes >= 0 && mes <= 11 && dia >= 1 && dia <= 31) {
-            return { fecha: new Date(anio, mes, dia), tieneAnio };
+    // Etiquetas habituales de apertura en Moodle
+    let reAp = new RegExp(`(?:apertura|abre|abierto|se\\s+abri[oó]\\s+el|se\\s+abre\\s+el|permitir\\s+entregas\\s+desde|disponible\\s+desde|disponible\\s+a\\s+partir\\s+de)\\s*:?\\s*([^\\n|;]{0,40}?\\b(?:\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?))`, 'i');
+    let mAp = txt.match(reAp);
+    if (mAp && mAp[1] && extraerInfoFecha(mAp[1])) {
+        apertura = mAp[1].trim();
+    }
+
+    // Etiquetas habituales de cierre/entrega en Moodle (prioridad: Fecha de entrega / Vencimiento / Cierre / Fecha límite)
+    let patronesCierre = [
+        new RegExp(`(?:fecha\\s+de\\s+entrega|vencimiento|vence)\\s*:?\\s*([^\\n|;]{0,40}?\\b(?:\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?))`, 'i'),
+        new RegExp(`(?:cierre|se\\s+cerr[oó]\\s+el|se\\s+cerrar[aá]\\s+el|se\\s+cierra\\s+el|cierra(?:\\s+el)?)\\s*:?\\s*([^\\n|;]{0,40}?\\b(?:\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?))`, 'i'),
+        new RegExp(`(?:fecha\\s+l[ií]mite|disponible\\s+hasta|hasta\\s+el)\\s*:?\\s*([^\\n|;]{0,40}?\\b(?:\\d{1,2}\\s*(?:de\\s+)?${REGEX_MESES}\\.?(?:\\s*(?:de\\s+)?20\\d{2})?|\\d{1,2}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?))`, 'i')
+    ];
+
+    for (let reC of patronesCierre) {
+        let mC = txt.match(reC);
+        if (mC && mC[1] && extraerInfoFecha(mC[1])) {
+            cierre = mC[1].trim();
+            break;
         }
     }
 
-    let meses = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
-    let mesesAbrev = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
-
-    let matchTxt = t.match(/(\d{1,2})\s+(?:de\s+)?([a-z]{3,12})(?:\s+(?:de\s+)?(\d{4}))?/);
-    if (!matchTxt) return null;
-
-    let dia = parseInt(matchTxt[1], 10);
-    let nombreMes = matchTxt[2].replace(/\./g, '');
-    let mesIdx = meses.findIndex(m => nombreMes === m || m.startsWith(nombreMes));
-    if (mesIdx === -1) mesIdx = mesesAbrev.findIndex(m => nombreMes.startsWith(m));
-    if (mesIdx === -1 || dia < 1 || dia > 31) return null;
-
-    let matchAnio = matchTxt[3] || t.match(/\b(20\d{2})\b/)?.[1];
-    let tieneAnio = !!matchAnio;
-    let anio = tieneAnio ? parseInt(matchAnio, 10) : anioBase;
-
-    return { fecha: new Date(anio, mesIdx, dia), tieneAnio };
+    return { apertura, cierre };
 }
 
-function finDeDia(dateObj) {
-    if (!dateObj) return null;
-    return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate(), 23, 59, 59, 999);
+// Lee apertura y cierre directamente desde la página interna de la actividad (/mod/assign, /mod/quiz, /mod/forum)
+function extraerFechasDesdePaginaActividad(doc) {
+    let apertura = null, cierre = null;
+    if (!doc) return { apertura, cierre };
+
+    let area = doc.querySelector('#region-main, #page-content, .main-content') || doc.body;
+    if (!area) return { apertura, cierre };
+
+    // 1. Bloque oficial de Moodle 4.x: [data-region="activity-dates"] / .activity-dates
+    let bloquesFecha = area.querySelectorAll('[data-region="activity-dates"], .activity-dates, .quizinfo, .submissionstatustable');
+    bloquesFecha.forEach(bl => {
+        let res = extraerFechasDesdeTextoActividad(bl.textContent);
+        if (!apertura && res.apertura) apertura = res.apertura;
+        if (!cierre && res.cierre) cierre = res.cierre;
+    });
+
+    // 2. Tablas de resumen de tareas / cuestionarios (<th>Fecha de entrega</th><td>...</td>)
+    if (!cierre || !apertura) {
+        area.querySelectorAll('table tr').forEach(tr => {
+            let th = tr.querySelector('th, td.c0');
+            let td = tr.querySelector('td.c1, td:last-child');
+            if (!th || !td || th === td) return;
+            let label = normalizarTexto(th.textContent);
+            let val = td.textContent.replace(/\s+/g, ' ').trim();
+            if (!extraerInfoFecha(val)) return;
+
+            if (!cierre && /(fecha de entrega|vencimiento|cierre|fecha limite)/.test(label)) {
+                cierre = val;
+            }
+            if (!apertura && /(apertura|permitir entregas desde|abierto|disponible desde)/.test(label)) {
+                apertura = val;
+            }
+        });
+    }
+
+    // 3. Respaldo: texto general del encabezado del módulo
+    if (!cierre) {
+        let resGeneral = extraerFechasDesdeTextoActividad(area.textContent.slice(0, 2500));
+        if (!apertura && resGeneral.apertura) apertura = resGeneral.apertura;
+        if (!cierre && resGeneral.cierre) cierre = resGeneral.cierre;
+    }
+
+    return { apertura, cierre };
 }
 
-// 🔄 Resuelve años cronológicos de todo el curso y guarda Date reales en unidades y actividades
-function resolverFechasCurso(arregloUnidades, mapaActividadFechas) {
-    let registros = [];
+// 🔄 Resolución cronológica determinista (sin corrupción por años viejos ni orden de iteración)
+function resolverFechasYUnidadesCurso(arregloUnidades, mapaActividadFechas, mapaActividadUnidad) {
+    let hoy = new Date();
+    let anioHoy = hoy.getFullYear();
+    let mesHoy = hoy.getMonth();
 
+    // 1. Recolectar infos crudas de unidades y actividades
+    let infosUnidades = [];
     arregloUnidades.forEach(u => {
-        let infoIni = extraerInfoFecha(u.inicio);
-        if (infoIni) registros.push({ destino: u, campo: 'inicioDate', ...infoIni });
-        if (u.termino && !/cierre del curso/i.test(u.termino)) {
-            let infoFin = extraerInfoFecha(u.termino);
-            if (infoFin) registros.push({ destino: u, campo: 'terminoDate', ...infoFin });
-        }
+        u._infoIni = extraerInfoFecha(u.inicio);
+        u._infoFinExp = (u.terminoExplicito) ? extraerInfoFecha(u.terminoExplicito) : null;
+        if (u._infoIni) infosUnidades.push(u._infoIni);
+        if (u._infoFinExp) infosUnidades.push(u._infoFinExp);
     });
 
+    let infosActs = [];
     Object.values(mapaActividadFechas).forEach(fObj => {
-        if (fObj.apertura) {
-            let infoA = extraerInfoFecha(fObj.apertura);
-            if (infoA) registros.push({ destino: fObj, campo: 'aperturaDate', ...infoA });
-        }
-        if (fObj.cierre) {
-            let infoC = extraerInfoFecha(fObj.cierre);
-            if (infoC) registros.push({ destino: fObj, campo: 'cierreDate', ...infoC });
-        }
+        fObj._infoAp = extraerInfoFecha(fObj.apertura);
+        fObj._infoCi = extraerInfoFecha(fObj.cierre);
+        if (fObj._infoAp) infosActs.push(fObj._infoAp);
+        if (fObj._infoCi) infosActs.push(fObj._infoCi);
     });
 
-    if (registros.length === 0) return;
+    // 2. Determinar el año base del curso (priorizando fechas recientes y mayoritarias, nunca años viejos aislados)
+    let fuenteAnios = infosUnidades.filter(x => x.tieneAnio);
+    if (fuenteAnios.length === 0) fuenteAnios = infosActs.filter(x => x.tieneAnio);
 
-    let conAnio = registros.filter(x => x.tieneAnio);
-    let anioHoy = new Date().getFullYear();
-    let mesHoy = new Date().getMonth();
-
-    let hayFinDeAnio = registros.some(x => x.fecha.getMonth() >= 7); // Ago-Dic
-    let hayInicioDeAnio = registros.some(x => x.fecha.getMonth() <= 1); // Ene-Feb
+    let todasInfos = [...infosUnidades, ...infosActs];
+    let hayFinDeAnio = todasInfos.some(x => x.fecha.getMonth() >= 7);  // Ago-Dic
+    let hayInicioDeAnio = todasInfos.some(x => x.fecha.getMonth() <= 2); // Ene-Mar
     let cruzaAnio = hayFinDeAnio && hayInicioDeAnio;
 
-    let anioBase;
-    if (conAnio.length > 0) {
-        anioBase = Math.min(...conAnio.map(x => x.fecha.getFullYear()));
-    } else if (cruzaAnio) {
-        anioBase = mesHoy <= 2 ? anioHoy - 1 : anioHoy;
-    } else if (mesHoy <= 1 && registros.every(x => x.fecha.getMonth() >= 7)) {
-        // En enero/febrero revisando un curso que terminó en oct-dic del año anterior
-        anioBase = anioHoy - 1;
-    } else {
-        anioBase = anioHoy;
-    }
-
-    let prevMes = null;
-    let anioCorriente = anioBase;
-
-    registros.forEach(item => {
-        let f = new Date(item.fecha.getTime());
-        if (!item.tieneAnio) {
-            let mes = f.getMonth();
-            if (cruzaAnio) {
-                f.setFullYear(mes <= 1 ? anioBase + 1 : anioBase);
+    let anioBase = anioHoy;
+    if (fuenteAnios.length > 0) {
+        // Filtrar años plausibles (anioHoy - 1 hasta anioHoy + 1) si existen
+        let plausibles = fuenteAnios.filter(x => x.fecha.getFullYear() >= anioHoy - 1 && x.fecha.getFullYear() <= anioHoy + 1);
+        let muestra = plausibles.length > 0 ? plausibles : fuenteAnios;
+        if (cruzaAnio) {
+            // El año base de un curso que cruza de dic a ene es el año de los meses Ago-Dic
+            let deFinAnio = muestra.filter(x => x.fecha.getMonth() >= 7);
+            if (deFinAnio.length > 0) {
+                anioBase = Math.max(...deFinAnio.map(x => x.fecha.getFullYear()));
             } else {
-                if (prevMes !== null && mes < prevMes - 3) anioCorriente++;
-                f.setFullYear(anioCorriente);
-                prevMes = mes;
+                anioBase = Math.max(...muestra.map(x => x.fecha.getFullYear())) - 1;
             }
         } else {
-            anioCorriente = f.getFullYear();
-            prevMes = f.getMonth();
+            // Moda (año más frecuente); empate -> el más reciente
+            let conteo = {};
+            muestra.forEach(x => {
+                let y = x.fecha.getFullYear();
+                conteo[y] = (conteo[y] || 0) + 1;
+            });
+            anioBase = parseInt(
+                Object.keys(conteo).sort((a, b) => (conteo[b] - conteo[a]) || (Number(b) - Number(a)))[0],
+                10
+            );
         }
-        item.destino[item.campo] = f;
+    } else {
+        // Ninguna fecha trae año explícito
+        if (cruzaAnio) {
+            anioBase = (mesHoy <= 2) ? anioHoy - 1 : anioHoy;
+        } else if (mesHoy <= 1 && todasInfos.length > 0 && todasInfos.every(x => x.fecha.getMonth() >= 7)) {
+            anioBase = anioHoy - 1;
+        } else if (mesHoy >= 10 && todasInfos.length > 0 && todasInfos.every(x => x.fecha.getMonth() <= 2)) {
+            anioBase = anioHoy + 1;
+        } else {
+            anioBase = anioHoy;
+        }
+    }
+
+    const asignarFechaReal = (info) => {
+        if (!info) return null;
+        if (info.tieneAnio) return inicioDeDia(info.fecha);
+        let m = info.fecha.getMonth();
+        let anio = (cruzaAnio && m <= 2) ? anioBase + 1 : anioBase;
+        return new Date(anio, m, info.fecha.getDate(), 0, 0, 0, 0);
+    };
+
+    // 3. Asignar fechas reales a actividades y unidades
+    Object.values(mapaActividadFechas).forEach(fObj => {
+        fObj.aperturaDate = asignarFechaReal(fObj._infoAp);
+        fObj.cierreDate = fObj._infoCi ? finDeDia(asignarFechaReal(fObj._infoCi)) : null;
     });
+
+    arregloUnidades.forEach(u => {
+        u.inicioDate = asignarFechaReal(u._infoIni);
+        u.terminoDate = u._infoFinExp ? finDeDia(asignarFechaReal(u._infoFinExp)) : null;
+    });
+
+    // 4. Si alguna unidad no tiene inicioDate, intentar inferir desde la apertura más temprana de sus actividades
+    arregloUnidades.forEach(u => {
+        if (!u.inicioDate) {
+            let aperturasUnidad = Object.entries(mapaActividadFechas)
+                .filter(([actId, f]) => mapaActividadUnidad[actId] === u.numeroUnidad && f.aperturaDate)
+                .map(([, f]) => f.aperturaDate)
+                .sort((a, b) => a - b);
+            if (aperturasUnidad.length > 0) {
+                u.inicioDate = aperturasUnidad[0];
+                if (!u.inicio) u.inicio = formatearFechaCorta(u.inicioDate);
+            }
+        }
+    });
+
+    // 5. Calcular cadencia real entre unidades consecutivas (días por unidad)
+    let brechas = [];
+    for (let idx = 0; idx < arregloUnidades.length - 1; idx++) {
+        let u1 = arregloUnidades[idx];
+        let u2 = arregloUnidades[idx + 1];
+        if (u1.inicioDate && u2.inicioDate) {
+            let diff = diffDiasCalendario(u2.inicioDate, u1.inicioDate);
+            if (diff >= 5 && diff <= 60) {
+                let saltoUnidades = Math.max(1, u2.numeroUnidad - u1.numeroUnidad);
+                brechas.push(diff / saltoUnidades);
+            }
+        }
+    }
+    let cadenciaDias = brechas.length > 0
+        ? Math.round(brechas.reduce((a, b) => a + b, 0) / brechas.length)
+        : 14;
+
+    // Si Unidad 1 sigue sin inicioDate pero Unidad 2 sí tiene, estimar Unidad 1 restando la cadencia
+    if (arregloUnidades.length >= 2 && !arregloUnidades[0].inicioDate && arregloUnidades[1].inicioDate) {
+        arregloUnidades[0].inicioDate = sumarDias(arregloUnidades[1].inicioDate, -cadenciaDias, false);
+        arregloUnidades[0].inicio = `${formatearFechaCorta(arregloUnidades[0].inicioDate)} (est.)`;
+    }
+
+    // 6. Determinar el TÉRMINO real de cada unidad:
+    //    - Si tiene terminoExplicito -> se respeta.
+    //    - Si existe siguiente unidad con inicioDate -> termina el DÍA ANTERIOR al inicio de la siguiente unidad (23:59).
+    //    - Si es la última unidad -> usa la fecha de cierre más tardía de sus actividades coherentes, o inicio + (cadencia - 1 día).
+    for (let idx = 0; idx < arregloUnidades.length; idx++) {
+        let uActual = arregloUnidades[idx];
+        let uSig = arregloUnidades[idx + 1];
+
+        if (uActual.terminoDate) {
+            uActual.termino = formatearFechaCorta(uActual.terminoDate);
+            continue;
+        }
+
+        if (uSig && uSig.inicioDate) {
+            // El día anterior al inicio de la siguiente unidad, a las 23:59:59
+            uActual.terminoDate = sumarDias(uSig.inicioDate, -1, true);
+            uActual.termino = formatearFechaCorta(uActual.terminoDate);
+        } else {
+            // Última unidad (o siguiente sin fecha): revisar cierres de actividades coherentes dentro de la unidad
+            let cierresUnidad = Object.entries(mapaActividadFechas)
+                .filter(([actId, f]) => {
+                    if (mapaActividadUnidad[actId] !== uActual.numeroUnidad || !f.cierreDate) return false;
+                    if (uActual.inicioDate) {
+                        let d = diffDiasCalendario(f.cierreDate, uActual.inicioDate);
+                        return d >= 0 && d <= 90;
+                    }
+                    return true;
+                })
+                .map(([, f]) => f.cierreDate)
+                .sort((a, b) => a - b);
+
+            if (cierresUnidad.length > 0) {
+                uActual.terminoDate = finDeDia(cierresUnidad[cierresUnidad.length - 1]);
+                uActual.termino = formatearFechaCorta(uActual.terminoDate);
+            } else if (uActual.inicioDate) {
+                // Duración inclusiva: si dura 14 días desde lunes 18, termina domingo 31 (+13 días)
+                uActual.terminoDate = sumarDias(uActual.inicioDate, Math.max(6, cadenciaDias - 1), true);
+                uActual.termino = `${formatearFechaCorta(uActual.terminoDate)} (est.)`;
+            } else {
+                uActual.termino = "Cierre del curso";
+            }
+        }
+    }
+
+    return { cadenciaDias, anioBase };
 }
 
-function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFechas) {
+function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFechas, cadenciaDias) {
     let nom = normalizarTexto(nombreCurso);
     let numUnidades = arregloUnidades ? arregloUnidades.length : 0;
 
-    let fechasInicioUnidad = [];
-    let todasFechas = [];
+    let fechasInicioUnidad = arregloUnidades.map(u => u.inicioDate).filter(Boolean).sort((a, b) => a - b);
+    let fechasTerminoUnidad = arregloUnidades.map(u => u.terminoDate).filter(Boolean).sort((a, b) => a - b);
 
-    arregloUnidades.forEach(u => {
-        if (u.inicioDate) {
-            fechasInicioUnidad.push(u.inicioDate);
-            todasFechas.push(u.inicioDate);
-        }
-        if (u.terminoDate) todasFechas.push(u.terminoDate);
-    });
-    Object.values(mapaActividadFechas).forEach(fObj => {
-        if (fObj.aperturaDate) todasFechas.push(fObj.aperturaDate);
-        if (fObj.cierreDate) todasFechas.push(fObj.cierreDate);
-    });
+    let primeraFecha = fechasInicioUnidad[0] || null;
+    let ultimaFecha = fechasTerminoUnidad[fechasTerminoUnidad.length - 1] || null;
 
-    fechasInicioUnidad.sort((a, b) => a - b);
-    todasFechas.sort((a, b) => a - b);
-
-    let primeraFecha = fechasInicioUnidad[0] || todasFechas[0] || null;
-    let ultimaFechaConocida = todasFechas.length > 0 ? todasFechas[todasFechas.length - 1] : null;
-
-    let spanUnidadesDias = 0;
-    let duracionPromUnidad = 0;
-    if (fechasInicioUnidad.length >= 2) {
-        spanUnidadesDias = Math.round((fechasInicioUnidad[fechasInicioUnidad.length - 1] - fechasInicioUnidad[0]) / 86400000);
-        duracionPromUnidad = spanUnidadesDias / (fechasInicioUnidad.length - 1);
+    if (!primeraFecha || !ultimaFecha) {
+        let actFechas = [];
+        Object.values(mapaActividadFechas).forEach(f => {
+            if (f.aperturaDate) actFechas.push(f.aperturaDate);
+            if (f.cierreDate) actFechas.push(f.cierreDate);
+        });
+        actFechas.sort((a, b) => a - b);
+        if (!primeraFecha && actFechas.length > 0) primeraFecha = actFechas[0];
+        if (!ultimaFecha && actFechas.length > 0) ultimaFecha = actFechas[actFechas.length - 1];
     }
 
-    let duracionTotalDias = 0;
-    if (primeraFecha && ultimaFechaConocida) {
-        let spanBruto = Math.round((ultimaFechaConocida - primeraFecha) / 86400000);
-        let ultimaIniUnidad = fechasInicioUnidad.length > 0 ? fechasInicioUnidad[fechasInicioUnidad.length - 1] : null;
-        let proyectadaFin = ultimaIniUnidad
-            ? new Date(ultimaIniUnidad.getTime() + ((duracionPromUnidad > 0 ? duracionPromUnidad : 14) * 86400000))
-            : ultimaFechaConocida;
-        let finFinal = proyectadaFin > ultimaFechaConocida ? proyectadaFin : ultimaFechaConocida;
-        duracionTotalDias = Math.max(spanBruto, Math.round((finFinal - primeraFecha) / 86400000));
-    }
+    let duracionTotalDias = (primeraFecha && ultimaFecha) ? diffDiasCalendario(ultimaFecha, primeraFecha) + 1 : 0;
+    let spanUnidadesDias = fechasInicioUnidad.length >= 2
+        ? diffDiasCalendario(fechasInicioUnidad[fechasInicioUnidad.length - 1], fechasInicioUnidad[0])
+        : 0;
 
     let semanasEst = duracionTotalDias > 0 ? Math.max(1, Math.round(duracionTotalDias / 7)) : null;
     let detalleBase = [
@@ -444,49 +671,47 @@ function determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFe
     ].filter(Boolean).join(" · ");
 
     if (/\b(semestral|semestre|anual|taller integrado|practica|seminario|tesis|memoria|proyecto de titulo|16\s*semanas|18\s*semanas|20\s*semanas)\b/i.test(nom)) {
-        return { ciclo: "Semestral", detalle: detalleBase || "Por tipo asignatura", duracionDias: duracionTotalDias, duracionPromUnidad };
+        return { ciclo: "Semestral", detalle: detalleBase || "Por tipo asignatura", duracionDias: duracionTotalDias };
     }
 
     let esSemestralPorDuracion =
         duracionTotalDias >= 78 ||
         spanUnidadesDias >= 63 ||
-        (duracionPromUnidad >= 21 && numUnidades >= 3) ||
+        (cadenciaDias >= 21 && numUnidades >= 3) ||
         (numUnidades >= 5 && duracionTotalDias >= 65);
 
     let esSemestralPorCruceMeses = false;
-    if (primeraFecha && ultimaFechaConocida) {
+    if (primeraFecha && ultimaFecha) {
         let mIni = primeraFecha.getMonth();
-        let mFin = ultimaFechaConocida.getMonth();
+        let mFin = ultimaFecha.getMonth();
         if ((mIni === 2 || mIni === 3) && (mFin === 5 || mFin === 6) && duracionTotalDias >= 70) esSemestralPorCruceMeses = true;
         if ((mIni === 7 || mIni === 8) && (mFin === 11 || mFin === 0 || mFin === 1)) esSemestralPorCruceMeses = true;
     }
 
     if (esSemestralPorDuracion || esSemestralPorCruceMeses) {
-        return { ciclo: "Semestral", detalle: detalleBase || "Duración extensa", duracionDias: duracionTotalDias, duracionPromUnidad };
+        return { ciclo: "Semestral", detalle: detalleBase || "Duración extensa", duracionDias: duracionTotalDias };
     }
 
     if (/\b(2do|segundo)\s*ciclo\b|\bciclo\s*2\b/i.test(nom)) {
-        return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
     }
     if (/\b(1er|primer)\s*ciclo\b|\bciclo\s*1\b/i.test(nom)) {
-        return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
     }
 
     if (primeraFecha) {
         let mIni = primeraFecha.getMonth();
         let dIni = primeraFecha.getDate();
 
-        // 1er Semestre (Marzo - Julio)
-        if (mIni === 2 || (mIni === 3 && dIni <= 20)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        if ((mIni === 3 && dIni > 20) || mIni === 4 || mIni === 5 || mIni === 6) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        if (mIni === 2 || (mIni === 3 && dIni <= 20)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
+        if ((mIni === 3 && dIni > 20) || mIni === 4 || mIni === 5 || mIni === 6) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
 
-        // 2do Semestre (Agosto - Enero/Febrero)
-        if (mIni === 7 || mIni === 8 || (mIni === 9 && dIni <= 10)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-        if ((mIni === 9 && dIni > 10) || mIni === 10 || mIni === 11 || mIni === 0 || mIni === 1) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
+        if (mIni === 7 || mIni === 8 || (mIni === 9 && dIni <= 10)) return { ciclo: "1er Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
+        if ((mIni === 9 && dIni > 10) || mIni === 10 || mIni === 11 || mIni === 0 || mIni === 1) return { ciclo: "2do Ciclo", detalle: detalleBase, duracionDias: duracionTotalDias };
     }
 
-    if (numUnidades >= 5) return { ciclo: "Semestral", detalle: detalleBase, duracionDias: duracionTotalDias, duracionPromUnidad };
-    return { ciclo: "1er Ciclo", detalle: detalleBase || "Sin fechas", duracionDias: duracionTotalDias, duracionPromUnidad };
+    if (numUnidades >= 5) return { ciclo: "Semestral", detalle: detalleBase, duracionDias: duracionTotalDias };
+    return { ciclo: "1er Ciclo", detalle: detalleBase || "Sin fechas", duracionDias: duracionTotalDias };
 }
 
 function obtenerNumeroUnidad(textoOriginal) {
@@ -509,7 +734,7 @@ function obtenerNumeroUnidad(textoOriginal) {
     return null;
 }
 
-// 🏷️ Clasificación de tipo de evaluación para ordenar: Foros -> Controles -> Tareas/Sumativas -> Formativas -> Examen Final
+// 🏷️ Ordenamiento por Tipo de Evaluación: Foros -> Controles -> Evaluaciones/Tareas -> Formativas -> Examen Final
 function clasificarTipoEvaluacion(nomNorm, tipoMod) {
     if (tipoMod === 'forum' || /\bforo\b|sala de clase/i.test(nomNorm)) {
         return { orden: 1, etiqueta: 'Foro', colorBg: '#f4ecf7', colorTxt: '#6c3483' };
@@ -570,19 +795,37 @@ function extraerEstructuraCurso(dCurso) {
 
         let esSeccionUnidad = /unidad|modulo|\bu\s*\d+\b|examen|evaluacion final|cierre/i.test(headerNorm);
 
-        let textoEl = sec.querySelector('.availabilityinfo, .section_availability, [data-region="availabilityinfo"], .isrestricted');
-        let fechaSeccion = "";
-        if (textoEl) {
-            let txt = textoEl.textContent.replace(/\s+/g, ' ');
-            let match = txt.match(/(?:disponible desde|disponible a partir de|abre:|desde)\s+([a-z0-9áéíóúñ\s,\/\-]+?\d{1,2}\s+(?:de\s+)?[a-z]{3,12}(?:\s+(?:de\s+)?\d{4})?)/i);
-            if (match && match[1]) {
-                fechaSeccion = match[1].trim();
-            } else {
-                let strong = textoEl.querySelector('strong');
-                if (strong && extraerInfoFecha(strong.textContent)) {
-                    fechaSeccion = strong.textContent.trim();
-                }
+        // 1. Buscar fecha o rango de fechas de la sección (disponibilidad + encabezado + resumen)
+        let fechaInicioSec = "";
+        let fechaTerminoSec = "";
+
+        let availEl = sec.querySelector('.availabilityinfo, .section_availability, [data-region="availabilityinfo"], .isrestricted');
+        let summaryEl = sec.querySelector('.summary, .section-summary-activities');
+        let textosSeccion = [
+            availEl ? availEl.textContent : '',
+            headerRaw,
+            summaryEl ? summaryEl.textContent.slice(0, 400) : ''
+        ].filter(Boolean);
+
+        for (let txtSec of textosSeccion) {
+            let rango = extraerRangoFechasTexto(txtSec);
+            if (rango.inicio && !fechaInicioSec) fechaInicioSec = rango.inicio;
+            if (rango.termino && !fechaTerminoSec) fechaTerminoSec = rango.termino;
+        }
+
+        if (!fechaInicioSec && availEl) {
+            let resAvail = extraerFechasDesdeTextoActividad(availEl.textContent);
+            if (resAvail.apertura) fechaInicioSec = resAvail.apertura;
+            if (resAvail.cierre && !fechaTerminoSec) fechaTerminoSec = resAvail.cierre;
+            if (!fechaInicioSec) {
+                let infoDirecta = extraerInfoFecha(availEl.textContent);
+                if (infoDirecta) fechaInicioSec = infoDirecta.textoLimpio;
             }
+        }
+
+        if (!fechaInicioSec) {
+            let infoHeader = extraerInfoFecha(headerRaw);
+            if (infoHeader) fechaInicioSec = infoHeader.textoLimpio;
         }
 
         let numUnidad = null;
@@ -591,7 +834,7 @@ function extraerEstructuraCurso(dCurso) {
             if (numDetectado !== null && esSeccionUnidad) {
                 numUnidad = numDetectado;
                 if (numUnidad > contadorSecuencial) contadorSecuencial = numUnidad;
-            } else if (esSeccionUnidad || fechaSeccion) {
+            } else if (esSeccionUnidad || fechaInicioSec) {
                 contadorSecuencial++;
                 numUnidad = contadorSecuencial;
             }
@@ -602,22 +845,23 @@ function extraerEstructuraCurso(dCurso) {
                 unidadesMap[numUnidad] = {
                     numeroUnidad: numUnidad,
                     titulo: headerRaw || `Unidad ${numUnidad}`,
-                    inicio: fechaSeccion || "",
+                    inicio: fechaInicioSec || "",
+                    terminoExplicito: fechaTerminoSec || "",
                     termino: "",
                     inicioDate: null,
-                    terminoDate: null,
-                    fechasAperturaAct: [],
-                    fechasCierreAct: []
+                    terminoDate: null
                 };
-            } else if (fechaSeccion && !unidadesMap[numUnidad].inicio) {
-                unidadesMap[numUnidad].inicio = fechaSeccion;
+            } else {
+                if (fechaInicioSec && !unidadesMap[numUnidad].inicio) unidadesMap[numUnidad].inicio = fechaInicioSec;
+                if (fechaTerminoSec && !unidadesMap[numUnidad].terminoExplicito) unidadesMap[numUnidad].terminoExplicito = fechaTerminoSec;
             }
         }
 
+        // 2. Mapear actividades y sus fechas visibles en la portada del curso
         let nodosAct = sec.querySelectorAll('li.activity, .activity-item, .activity, .modtype_quiz, .modtype_assign, .modtype_forum');
         let linksProcesados = new Set();
 
-        const procesarLink = (a, contenedorTxt) => {
+        const procesarLink = (a, contenedorEl) => {
             let m = (a.href || "").match(/\/mod\/([a-z0-9_]+)\/.*[?&]id=(\d+)/i);
             if (!m) return;
             let tipoMod = m[1].toLowerCase();
@@ -628,11 +872,12 @@ function extraerEstructuraCurso(dCurso) {
             mapaActividadTipo[actId] = tipoMod;
             if (numUnidad !== null) mapaActividadUnidad[actId] = numUnidad;
 
-            let txt = (contenedorTxt || "").replace(/\s+/g, ' ');
-            let matchApertura = txt.match(/(?:apertura|abre|disponible desde):\s*([a-z0-9áéíóúñ\s,\/\-]+?\d{1,2}\s+(?:de\s+)?[a-z]{3,12}(?:\s+(?:de\s+)?\d{4})?)/i);
-            let matchCierre = txt.match(/(?:cierre|vencimiento|fecha l[ií]mite|hasta|cierra):\s*([a-z0-9áéíóúñ\s,\/\-]+?\d{1,2}\s+(?:de\s+)?[a-z]{3,12}(?:\s+(?:de\s+)?\d{4})?)/i);
-            let aperturaVal = matchApertura ? matchApertura[1].trim() : null;
-            let cierreVal = matchCierre ? matchCierre[1].trim() : null;
+            let contenedorTxt = contenedorEl ? contenedorEl.textContent : "";
+            let resAct = extraerFechasDesdeTextoActividad(contenedorTxt);
+            let rangoAct = extraerRangoFechasTexto(contenedorTxt);
+
+            let aperturaVal = resAct.apertura || rangoAct.inicio || null;
+            let cierreVal = resAct.cierre || rangoAct.termino || null;
 
             if (aperturaVal || cierreVal) {
                 mapaActividadFechas[actId] = {
@@ -641,40 +886,20 @@ function extraerEstructuraCurso(dCurso) {
                     aperturaDate: null,
                     cierreDate: null
                 };
-                if (numUnidad !== null && unidadesMap[numUnidad]) {
-                    if (aperturaVal) unidadesMap[numUnidad].fechasAperturaAct.push(aperturaVal);
-                    if (cierreVal) unidadesMap[numUnidad].fechasCierreAct.push(cierreVal);
-                }
             }
         };
 
         nodosAct.forEach(actEl => {
             let link = actEl.querySelector('a[href*="/mod/"]');
-            if (link) procesarLink(link, actEl.textContent);
+            if (link) procesarLink(link, actEl);
         });
-        sec.querySelectorAll('a[href*="/mod/"]').forEach(a => procesarLink(a, a.closest('li, div')?.textContent || ""));
+        sec.querySelectorAll('a[href*="/mod/"]').forEach(a => {
+            let cont = a.closest('li.activity, .activity-item, .activity, .mod-indent-outer, li') || a.parentElement;
+            procesarLink(a, cont);
+        });
     });
 
     let arregloUnidades = Object.values(unidadesMap).sort((a, b) => a.numeroUnidad - b.numeroUnidad);
-
-    arregloUnidades.forEach(u => {
-        if (!u.inicio && u.fechasAperturaAct.length > 0) u.inicio = u.fechasAperturaAct[0];
-    });
-
-    for (let idx = 0; idx < arregloUnidades.length; idx++) {
-        let uActual = arregloUnidades[idx];
-        let uSiguiente = arregloUnidades[idx + 1];
-        if (uSiguiente && uSiguiente.inicio) {
-            uActual.termino = uSiguiente.inicio;
-        } else if (uActual.fechasCierreAct.length > 0) {
-            uActual.termino = uActual.fechasCierreAct[uActual.fechasCierreAct.length - 1];
-        } else {
-            uActual.termino = "Cierre del curso";
-        }
-    }
-
-    // Resolver años cronológicos de todas las unidades y actividades en conjunto
-    resolverFechasCurso(arregloUnidades, mapaActividadFechas);
 
     return { arregloUnidades, mapaActividadUnidad, mapaActividadFechas, mapaActividadTipo };
 }
@@ -698,9 +923,10 @@ function parsearNotaCelda(celda) {
     return nota;
 }
 
-// 🚦 Evaluación precisa del estado de plazo de calificación (7 días posteriores al término)
+// 🚦 Evaluación exacta del plazo docente (máximo 7 días posteriores al término)
 function evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite) {
     let ahora = new Date();
+    let hoyInicio = inicioDeDia(ahora);
 
     if (faltan === 0) {
         return {
@@ -713,7 +939,7 @@ function evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite
         };
     }
 
-    if (fInicio && ahora < fInicio) {
+    if (fInicio && diffDiasCalendario(fInicio, hoyInicio) > 0) {
         return {
             codigo: 'proxima',
             atrasada: false,
@@ -724,7 +950,7 @@ function evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite
         };
     }
 
-    if (fTermino && ahora <= fTermino) {
+    if (fTermino && diffDiasCalendario(fTermino, hoyInicio) >= 0) {
         return {
             codigo: 'en_curso',
             atrasada: false,
@@ -735,20 +961,30 @@ function evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite
         };
     }
 
-    if (fLimite && ahora <= fLimite) {
-        let diasRestantes = Math.max(1, Math.ceil((fLimite - ahora) / 86400000));
-        return {
-            codigo: 'en_plazo_docente',
-            atrasada: false,
-            etiqueta: `🕒 En plazo (${diasRestantes}d)`,
-            colorTextoFaltan: '#b9770e',
-            bgRendimiento: '#fef9e7',
-            colorBtn: '#d68910'
-        };
-    }
-
-    if (fLimite && ahora > fLimite) {
-        let diasAtraso = Math.max(1, Math.floor((ahora - fLimite) / 86400000));
+    if (fLimite) {
+        let diasParaVencer = diffDiasCalendario(fLimite, hoyInicio);
+        if (diasParaVencer > 0) {
+            return {
+                codigo: 'en_plazo_docente',
+                atrasada: false,
+                etiqueta: `🕒 En plazo (${diasParaVencer}d)`,
+                colorTextoFaltan: '#b9770e',
+                bgRendimiento: '#fef9e7',
+                colorBtn: '#d68910'
+            };
+        }
+        if (diasParaVencer === 0) {
+            return {
+                codigo: 'en_plazo_docente',
+                atrasada: false,
+                etiqueta: '🕒 Último día plazo',
+                colorTextoFaltan: '#b9770e',
+                bgRendimiento: '#fef5e7',
+                colorBtn: '#d68910'
+            };
+        }
+        // diasParaVencer < 0 => venció la semana de plazo docente
+        let diasAtraso = Math.abs(diasParaVencer);
         return {
             codigo: 'vencida',
             atrasada: true,
@@ -818,7 +1054,6 @@ window.enviarCorreoRetencion = function(cursoIdx, estIdx, tipo) {
         cuerpo = `Estimado/a ${est.nombre},\n\nJunto con saludar, nos comunicamos desde la Escuela de Psicología en el marco de nuestro acompañamiento estudiantil, ya que en la asignatura "${curso.nombreCurso}" registra calificaciones iguales o inferiores a 4,5:\n\n${listaNotasTxt}${est.promedio !== null ? `\n(Promedio actual: ${formatearNotaCL(est.promedio)})` : ''}\n\nNuestro objetivo es apoyarle a tiempo para mejorar su desempeño. Por favor cuéntenos si tiene dudas con los contenidos, dificultades con las evaluaciones o si requiere coordinar apoyo con la escuela.\n\nQuedamos atentos a su respuesta.\n\nSaludos cordiales.`;
     }
 
-    // ✅ Registrar envío automáticamente en historial persistente
     registrarEnvioContacto(curso.idCurso, est, tipo);
     actualizarBotonRetencionEnTabla(cursoIdx);
     if (window.__MODAL_RET_ACTUAL__ && window.__MODAL_RET_ACTUAL__.cursoIdx === cursoIdx) {
@@ -1320,7 +1555,7 @@ window.mostrarDashboardModal = function(datosExtraidos) {
             <div style="background:linear-gradient(135deg, #2c3e50, #1a252f); color:white; padding:18px 25px; display:flex; justify-content:space-between; align-items:center;">
                 <div>
                     <h2 style="margin:0; font-size:20px; font-weight:bold;">📊 Dashboard de Control, Ciclos y Retención</h2>
-                    <p style="margin:4px 0 0 0; font-size:12px; opacity:0.8;">Solo contabiliza atrasos docentes una vez cumplida la semana posterior al cierre de la evaluación</p>
+                    <p style="margin:4px 0 0 0; font-size:12px; opacity:0.8;">Solo contabiliza atrasos docentes una vez cumplida la semana posterior al cierre de la evaluación / unidad</p>
                 </div>
                 <button onclick="document.getElementById('modal-dashboard').remove()" style="background:#e74c3c; color:white; border:none; padding:8px 16px; border-radius:6px; cursor:pointer; font-weight:bold; font-size:13px;">❌ Cerrar</button>
             </div>
@@ -1421,11 +1656,11 @@ async function ejecutarExtractor(estudianteObjetivo){
     let esBusquedaEstudiante = estudianteObjetivo !== null;
     let datosExtraidos = [];
 
-    document.body.innerHTML=`<div style='position:fixed;top:0;left:0;width:100%;height:100%;background:white;z-index:9999;padding:50px;font-family:sans-serif;text-align:center;'><h2>${esBusquedaEstudiante?'🔍 Buscando estudiante...':'REVISANDO ASIGNATURAS Y RETENCIÓN'}</h2><div style='width:80%;background:#eee;height:20px;margin:20px auto;border-radius:10px;overflow:hidden;'><div id='p' style='width:0%;background:#2980b9;height:100%;transition:0.3s;'></div></div><p id='s'>Mapeando ciclos, unidades, evaluaciones y alertas estudiantiles...</p><p id='pct'>0%</p></div>`;
+    document.body.innerHTML=`<div style='position:fixed;top:0;left:0;width:100%;height:100%;background:white;z-index:9999;padding:50px;font-family:sans-serif;text-align:center;'><h2>${esBusquedaEstudiante?'🔍 Buscando estudiante...':'REVISANDO ASIGNATURAS Y RETENCIÓN'}</h2><div style='width:80%;background:#eee;height:20px;margin:20px auto;border-radius:10px;overflow:hidden;'><div id='p' style='width:0%;background:#2980b9;height:100%;transition:0.3s;'></div></div><p id='s'>Mapeando ciclos, unidades, plazos de evaluación y alertas estudiantiles...</p><p id='pct'>0%</p></div>`;
 
     for(let i=0; i<ids.length; i++){
         try{
-            await esperar(300);
+            await esperar(250);
 
             let r = await fetchSeguro(`https://e-campus.uniacc.cl/grade/report/grader/index.php?id=${ids[i]}&perpage=5000&collapsed=0`);
             if(!r.ok) continue;
@@ -1520,16 +1755,12 @@ async function ejecutarExtractor(estudianteObjetivo){
                 }
             }
 
-            // 2. ESTRUCTURA DE UNIDADES Y FECHAS DEL CURSO
+            // 2. ESTRUCTURA DE UNIDADES Y FECHAS DE PORTADA DEL CURSO
             let rCurso = await fetchSeguro(`https://e-campus.uniacc.cl/course/view.php?id=${ids[i]}`);
             let dCurso = new DOMParser().parseFromString(rCurso.ok ? await rCurso.text() : "", "text/html");
             let { arregloUnidades, mapaActividadUnidad, mapaActividadFechas, mapaActividadTipo } = extraerEstructuraCurso(dCurso);
 
-            let resCiclo = determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFechas);
-            let cicloAsignatura = resCiclo.ciclo;
-            let detalleCiclo = resCiclo.detalle;
-
-            // 3. SELECCIÓN Y ORDENAMIENTO DE EVALUACIONES POR TIPO -> UNIDAD
+            // 3. SELECCIÓN DE EVALUACIONES DEL LIBRO DE CALIFICACIONES
             let filaMaestra = Array.from(d.querySelectorAll('table tr')).find(f =>
                 (f.textContent || "").includes("Nombre / Apellido") || (f.textContent || "").includes("Dirección de correo")
             );
@@ -1584,6 +1815,7 @@ async function ejecutarExtractor(estudianteObjetivo){
                     if (esPorMod || esPorPalabra) {
                         let unidadAsignada = asignarUnidad(nom, colValidas.length, arregloUnidades.length, actId, mapaActividadUnidad);
                         let tipoInfo = clasificarTipoEvaluacion(nomNorm, tipoMod);
+                        if (actId && !mapaActividadUnidad[actId]) mapaActividadUnidad[actId] = unidadAsignada;
                         colValidas.push({
                             idx: idx,
                             nom: nom,
@@ -1613,45 +1845,117 @@ async function ejecutarExtractor(estudianteObjetivo){
                 });
 
                 // 🎯 ORDENAMIENTO POR TIPO DE EVALUACIÓN Y LUEGO POR UNIDAD
-                // Ej: Foros (U1, U2, U3...) -> Controles (U1, U2, U3...) -> Evaluaciones/Tareas (U1, U2...) -> Formativas -> Examen Final
                 colValidas.sort((a, b) =>
                     (a.tipoInfo.orden - b.tipoInfo.orden) ||
                     (a.unidadAsignada - b.unidadAsignada) ||
                     (a.idx - b.idx)
                 );
 
-                // Helper interno para calcular fechas reales (con año cronológico ya resuelto)
-                const resolverPlazosColumna = (col) => {
+                // 🔍 CONSULTA PROLIJA DE PLAZOS DENTRO DE CADA EVALUACIÓN (solo si la portada no mostraba cierre)
+                let colsSinCierre = colValidas.filter(c =>
+                    c.urlDirecta &&
+                    c.actId &&
+                    c.tipoMod !== 'forum' && // los foros se inspeccionan abajo y reutilizan su HTML
+                    !(mapaActividadFechas[c.actId] && mapaActividadFechas[c.actId].cierre)
+                );
+                // Procesar en lotes pequeños de 3 para mantener velocidad y resguardo de red
+                for (let b = 0; b < colsSinCierre.length; b += 3) {
+                    let lote = colsSinCierre.slice(b, b + 3);
+                    await Promise.all(lote.map(async col => {
+                        try {
+                            let rAct = await fetchSeguro(col.urlDirecta);
+                            if (!rAct.ok) return;
+                            let dAct = new DOMParser().parseFromString(await rAct.text(), "text/html");
+                            let fechasPag = extraerFechasDesdePaginaActividad(dAct);
+                            if (fechasPag.apertura || fechasPag.cierre) {
+                                let prev = mapaActividadFechas[col.actId] || {};
+                                mapaActividadFechas[col.actId] = {
+                                    apertura: prev.apertura || fechasPag.apertura || null,
+                                    cierre: prev.cierre || fechasPag.cierre || null,
+                                    aperturaDate: null,
+                                    cierreDate: null
+                                };
+                            }
+                        } catch (e) {}
+                    }));
+                    if (b + 3 < colsSinCierre.length) await esperar(120);
+                }
+
+                // 4. RESOLVER TODAS LAS FECHAS REALES (UNIDADES + EVALUACIONES) Y CLASIFICAR CICLO
+                let { cadenciaDias } = resolverFechasYUnidadesCurso(arregloUnidades, mapaActividadFechas, mapaActividadUnidad);
+                let resCiclo = determinarCicloAsignatura(nombreCurso, arregloUnidades, mapaActividadFechas, cadenciaDias);
+                let cicloAsignatura = resCiclo.ciclo;
+                let detalleCiclo = resCiclo.detalle;
+
+                // Combinar Inicio/Término de Unidad + Plazo propio de Evaluación => Plazo Máximo Docente (+7 días)
+                const resolverPlazosColumna = (col, fechasExtraForo = null) => {
                     let uObj = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
                     let actFechas = col.actId ? mapaActividadFechas[col.actId] : null;
 
-                    let fIniTexto = (actFechas && actFechas.apertura) || (uObj && uObj.inicio) || "No especificada";
-                    let fFinTexto = (actFechas && actFechas.cierre) || (uObj && uObj.termino) || "Cierre del curso";
+                    let uInicio = uObj ? uObj.inicioDate : null;
+                    let uTermino = uObj ? uObj.terminoDate : null;
 
-                    let fInicio = (actFechas && actFechas.aperturaDate) || (uObj && uObj.inicioDate) || null;
-                    let fTermino = null;
+                    let eApertura = actFechas ? actFechas.aperturaDate : null;
+                    let eCierre = actFechas ? actFechas.cierreDate : null;
 
-                    if (actFechas && actFechas.cierreDate) {
-                        fTermino = finDeDia(actFechas.cierreDate);
-                    } else if (uObj && uObj.terminoDate) {
-                        fTermino = finDeDia(uObj.terminoDate);
-                    } else if (fInicio) {
-                        let durUnit = resCiclo.duracionPromUnidad >= 7
-                            ? Math.round(resCiclo.duracionPromUnidad)
-                            : (cicloAsignatura === "Semestral" ? 28 : 14);
-                        let estFin = new Date(fInicio.getTime() + (durUnit * 86400000));
-                        fTermino = finDeDia(estFin);
+                    // Si el foro trajo cierre propio desde su página, convertirlo con el mismo criterio
+                    if (!eCierre && fechasExtraForo && fechasExtraForo.cierre) {
+                        let inf = extraerInfoFecha(fechasExtraForo.cierre, uInicio ? uInicio.getFullYear() : new Date().getFullYear());
+                        if (inf) eCierre = finDeDia(inf.fecha);
+                    }
+                    if (!eApertura && fechasExtraForo && fechasExtraForo.apertura) {
+                        let inf = extraerInfoFecha(fechasExtraForo.apertura, uInicio ? uInicio.getFullYear() : new Date().getFullYear());
+                        if (inf) eApertura = inicioDeDia(inf.fecha);
                     }
 
-                    // Plazo docente: 7 días completos posteriores al término de la evaluación
-                    let fLimite = fTermino ? new Date(fTermino.getTime() + (7 * 86400000)) : null;
+                    // Validar coherencia de la fecha de evaluación respecto a la unidad (evitar fechas viejas de cursos clonados)
+                    const esFechaCoherente = (fechaEval) => {
+                        if (!fechaEval) return false;
+                        if (uInicio) {
+                            let difIni = diffDiasCalendario(fechaEval, uInicio);
+                            // Coherente si no está más de 15 días antes de que abra la unidad ni más de 90 días después
+                            if (difIni < -15 || difIni > 90) return false;
+                        }
+                        return true;
+                    };
 
-                    let lineaLimite = fLimite
-                        ? `<br><span style="color:#5d6d7e;font-size:10px;"><b>Límite docente:</b> ${formatearFechaCorta(fLimite)}</span>`
-                        : '';
-                    let fechasStr = `<b>Inicio:</b> ${escHtml(fIniTexto)}<br><b>Término:</b> ${escHtml(fFinTexto)}${lineaLimite}`;
+                    if (!esFechaCoherente(eApertura)) eApertura = null;
+                    if (!esFechaCoherente(eCierre)) eCierre = null;
 
-                    return { fInicio, fTermino, fLimite, fechasStr, textoTermino: fFinTexto };
+                    let fInicio = eApertura || uInicio || null;
+                    let fTermino = null;
+                    let origenCierre = "";
+
+                    if (eCierre) {
+                        fTermino = finDeDia(eCierre);
+                        origenCierre = "eval.";
+                    } else if (uTermino) {
+                        fTermino = finDeDia(uTermino);
+                        origenCierre = "unidad";
+                    } else if (fInicio) {
+                        let durEst = cadenciaDias >= 7 ? cadenciaDias : (cicloAsignatura === "Semestral" ? 28 : 14);
+                        fTermino = sumarDias(fInicio, durEst - 1, true);
+                        origenCierre = "est.";
+                    }
+
+                    // Plazo docente: máximo 7 días calendario posteriores al cierre de la evaluación/unidad
+                    let fLimite = fTermino ? sumarDias(fTermino, PLAZO_DOCENTE_DIAS, true) : null;
+
+                    // Formato claro para auditar unidad + cierre considerado + límite docente
+                    let lineas = [];
+                    if (uInicio || uTermino) {
+                        lineas.push(`<b>U${col.unidadAsignada}:</b> ${uInicio ? formatearFechaCorta(uInicio) : '?'} → ${uTermino ? formatearFechaCorta(uTermino) : '?'}`);
+                    }
+                    if (fTermino) {
+                        lineas.push(`<b>Cierre (${origenCierre}):</b> ${formatearFechaCorta(fTermino)}`);
+                    } else {
+                        lineas.push(`<b>Cierre:</b> No especificado`);
+                    }
+                    if (fLimite) {
+                        lineas.push(`<span style="color:#5d6d7e;font-size:10px;"><b>Plazo docente (+7d):</b> ${formatearFechaCorta(fLimite)}</span>`);
+                    }
+
+                    return { fInicio, fTermino, fLimite, fechasStr: lineas.join('<br>') };
                 };
 
                 if(esBusquedaEstudiante){
@@ -1664,13 +1968,17 @@ async function ejecutarExtractor(estudianteObjetivo){
                         for(let col of colValidas){
                             let notaNum = parsearNotaCelda(filaEstudiante.cells[col.idx]);
                             let notaTexto = notaNum !== null ? formatearNotaCL(notaNum) : "-";
-                            let { fInicio, fechasStr } = resolverPlazosColumna(col);
 
+                            let uObjTmp = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
                             let statusForo = "No aplica";
+                            let fechasForo = null;
                             if(col.tipoMod === 'forum' || /foro/i.test(col.nom)) {
-                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicio);
+                                let resForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, uObjTmp?.inicioDate || null);
+                                statusForo = resForo.html;
+                                fechasForo = resForo.fechas;
                             }
 
+                            let { fechasStr } = resolverPlazosColumna(col, fechasForo);
                             let nombreCorto = generarNombreCorto(col.nom, col.unidadAsignada);
                             cursoObj.items.push({
                                 colNom: nombreCorto,
@@ -1735,13 +2043,16 @@ async function ejecutarExtractor(estudianteObjetivo){
                         });
 
                         if(totalAlumnos > 0){
-                            let { fInicio, fTermino, fLimite, fechasStr, textoTermino } = resolverPlazosColumna(col);
-
+                            let uObjTmp = arregloUnidades.find(u => u.numeroUnidad === col.unidadAsignada) || arregloUnidades[col.unidadAsignada - 1];
                             let statusForo = "No aplica";
+                            let fechasForo = null;
                             if(col.tipoMod === 'forum' || /foro/i.test(col.nom)) {
-                                statusForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, fInicio);
+                                let resForo = await verificarEstadoForo(col, ids[i], pNombre, pId, dCurso, uObjTmp?.inicioDate || null);
+                                statusForo = resForo.html;
+                                fechasForo = resForo.fechas;
                             }
 
+                            let { fInicio, fTermino, fLimite, fechasStr } = resolverPlazosColumna(col, fechasForo);
                             let rendimiento = Math.round((totalAlumnos - faltan) / totalAlumnos * 100);
                             let estadoPlazo = evaluarEstadoPlazoNotas(faltan, rendimiento, fInicio, fTermino, fLimite);
 
@@ -1754,7 +2065,6 @@ async function ejecutarExtractor(estudianteObjetivo){
                                 totalAlumnos: totalAlumnos,
                                 rendimiento: rendimiento,
                                 fechasStr: fechasStr,
-                                textoTermino: textoTermino,
                                 estudiantesSinNota: estudiantesSinNota,
                                 fLimite: fLimite,
                                 estadoPlazo: estadoPlazo
@@ -1814,7 +2124,6 @@ async function ejecutarExtractor(estudianteObjetivo){
                             retencion: retencionCurso
                         };
 
-                        // Solo se consideran pendientes de notas las evaluaciones con plazo docente VENCIDO
                         let cursoFaltanNotas = filasAImprimir.some(item => item.estadoPlazo.atrasada);
                         let cursoFaltaForo = filasAImprimir.some(item => item.statusForo.includes('❌ No'));
                         let sinAcceso7Dias = calcularDiasInactividad(pAcceso) >= 7;
@@ -1838,7 +2147,6 @@ async function ejecutarExtractor(estudianteObjetivo){
 
                         let arrayBotones = [];
 
-                        // Botón de Retención por asignatura (muestra pendientes de contactar)
                         let nAlertas = retencionCurso.enRiesgo.length;
                         let nEnviados = retencionCurso.enRiesgo.filter(e => {
                             let reg = obtenerRegistroContacto(ids[i], e);
@@ -2257,7 +2565,7 @@ async function ejecutarExtractor(estudianteObjetivo){
                             ? `<button onclick="window.mostrarEstudiantesSinNota('${safeEstudiantes}')" style="padding:4px 8px; background:${ep.colorBtn}; color:white; border:none; border-radius:4px; cursor:pointer; font-size:10px; font-weight:bold;">Ver Alumnos</button>`
                             : `<span style="color:#27ae60;font-size:10px;font-weight:bold;">✅ Completo</span>`;
 
-                        html += `<td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}font-size:11px;'>${it.fechasStr}</td>
+                        html += `<td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}font-size:11px;line-height:1.35;'>${it.fechasStr}</td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}'>${badgeTipo}${escHtml(it.colNom)}</td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;'>${it.statusForo}</td>
                                  <td style='padding:8px;border:1px solid #bdc3c7;${estiloSeparador}text-align:center;font-weight:bold;color:${ep.colorTextoFaltan};'>${it.faltan}</td>
@@ -2282,11 +2590,12 @@ async function ejecutarExtractor(estudianteObjetivo){
 }
 
 // =========================================================================
-// 🎯 REVISIÓN DE FOROS PRECISA Y ROBUSTA
+// 🎯 REVISIÓN DE FOROS (Y EXTRACCIÓN DE FECHAS PROPIAS DEL FORO)
 // =========================================================================
 
 async function verificarEstadoForo(col, idCurso, pNombre, pId, dCursoPreload, fInicioObj) {
-    let aunNoInicia = fInicioObj && (new Date() < fInicioObj);
+    let hoyInicio = inicioDeDia(new Date());
+    let aunNoInicia = fInicioObj && diffDiasCalendario(fInicioObj, hoyInicio) > 0;
     let urlForoObjetivo = col.urlDirecta && (col.urlDirecta.includes("mod/forum/view.php") || col.urlDirecta.includes("mod/forum/discuss.php")) ? col.urlDirecta : null;
 
     if (!urlForoObjetivo || !urlForoObjetivo.includes("forum")) {
@@ -2323,21 +2632,29 @@ async function verificarEstadoForo(col, idCurso, pNombre, pId, dCursoPreload, fI
     }
 
     if (!urlForoObjetivo) {
-        return aunNoInicia
-            ? "<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>"
-            : "<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span>";
+        return {
+            html: aunNoInicia
+                ? "<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>"
+                : "<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span>",
+            fechas: null
+        };
     }
     let linkDebug = `<br><a href="${urlForoObjetivo}" target="_blank" style="font-size:10px;color:#3498db;text-decoration:none;">🔗 Ver foro</a>`;
 
     try {
         let rForo = await fetchSeguro(urlForoObjetivo);
         if (!rForo.ok) {
-            return aunNoInicia
-                ? `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>${linkDebug}`
-                : "<span style='color:#7f8c8d;'>⚠️ Error</span>";
+            return {
+                html: aunNoInicia
+                    ? `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>${linkDebug}`
+                    : "<span style='color:#7f8c8d;'>⚠️ Error</span>",
+                fechas: null
+            };
         }
 
         let dForo = new DOMParser().parseFromString(await rForo.text(), "text/html");
+        let fechasForo = extraerFechasDesdePaginaActividad(dForo);
+
         let profeEncontrado = false;
         let estudiantes = new Set();
 
@@ -2376,26 +2693,29 @@ async function verificarEstadoForo(col, idCurso, pNombre, pId, dCursoPreload, fI
                 if (!rDeb.ok) continue;
                 let docDeb = new DOMParser().parseFromString(await rDeb.text(), "text/html");
                 analizarContenidoForo(docDeb);
-                await esperar(250);
+                await esperar(200);
             } catch(e) {}
         }
 
-        if (profeEncontrado) return `<span style='color:#27ae60;font-weight:bold;'>✅ Sí</span>${linkDebug}`;
-        if (aunNoInicia) return `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>${linkDebug}`;
+        if (profeEncontrado) return { html: `<span style='color:#27ae60;font-weight:bold;'>✅ Sí</span>${linkDebug}`, fechas: fechasForo };
+        if (aunNoInicia) return { html: `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>${linkDebug}`, fechas: fechasForo };
 
         let arrEstudiantes = Array.from(estudiantes);
         if (arrEstudiantes.length === 0) {
-            return `<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span><br><small style='font-size:10px;color:#888;'>Sin discusiones</small>${linkDebug}`;
+            return { html: `<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span><br><small style='font-size:10px;color:#888;'>Sin discusiones</small>${linkDebug}`, fechas: fechasForo };
         }
 
         let muestra = arrEstudiantes.slice(0, 2).join(', ');
         if (arrEstudiantes.length > 2) muestra += '...';
-        return `<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span><br><small style='font-size:10px;color:#888;'>Alumnos: ${escHtml(muestra)}</small>${linkDebug}`;
+        return { html: `<span style='color:#c0392b;font-weight:bold;'>❌ No hay foro</span><br><small style='font-size:10px;color:#888;'>Alumnos: ${escHtml(muestra)}</small>${linkDebug}`, fechas: fechasForo };
 
     } catch(e) {
-        return aunNoInicia
-            ? `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>`
-            : "<span style='color:#7f8c8d;'>⚠️ Error</span>";
+        return {
+            html: aunNoInicia
+                ? `<span style='color:#f39c12;font-weight:bold;'>🟡 Aún no inicia</span>`
+                : "<span style='color:#7f8c8d;'>⚠️ Error</span>",
+            fechas: null
+        };
     }
 }
 
