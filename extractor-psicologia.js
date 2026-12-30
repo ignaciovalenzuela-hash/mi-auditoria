@@ -1,6 +1,6 @@
 (async function(){
 /* 👇 TODOS TUS IDs CARGADOS 👇 */
-const ids=[55853, 55901, 55933, 55854, 55902, 55934, 55855, 55903, 55935, 55856, 55904, 55936, 55857, 55905, 55937];
+const ids=[55853, 55901, 55933, 55854, 55902, 55934, 55855, 55903, 55935, 55856, 55904, 55936, 55857, 55905, 55937, 55858, 55906, 55938, 55980, 55859, 55907, 55939, 55960, 55981, 55860, 55908, 55940, 55961, 55982, 55861, 55909, 55941, 55962, 55983, 55862];
 const coloresPastel=['#ffffff', '#f8fafc'];
 const UMBRAL_INACTIVIDAD_ESTUDIANTE = 7; // Días sin ingreso para alerta de retención
 const UMBRAL_NOTA_BAJA = 4.5;            // Nota igual o inferior para alerta de retención
